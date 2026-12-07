@@ -30,7 +30,15 @@ import {
   summarizeSessionStats,
 } from "../pi-extension/subagents/session.ts";
 
-import { shellEscape } from "../pi-extension/subagents/tmux.ts";
+import {
+  shellEscape,
+  withExitRecording,
+  isLaunchAlive,
+  exitCodeFileFor,
+  launchPidFileFor,
+  pollForExit,
+} from "../pi-extension/subagents/tmux.ts";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   advanceStatusState,
   capStatusLines,
@@ -1344,25 +1352,32 @@ describe("subagent discovery", () => {
     });
   });
 
-  it("buildPiPromptArgs inserts separator for artifact-backed launches with skills", () => {
+  it("buildPiPromptArgs passes just the task when there are no skills", () => {
     assert.deepEqual(
-      testApi.buildPiPromptArgs({ effectiveSkills: "review,lint", taskDelivery: "artifact", taskArg: "@artifact.md" }),
-      ["", "/skill:review", "/skill:lint", "@artifact.md"],
-    );
-  });
-
-  it("buildPiPromptArgs omits separator for artifact-backed launches without skills", () => {
-    assert.deepEqual(
-      testApi.buildPiPromptArgs({ effectiveSkills: undefined, taskDelivery: "artifact", taskArg: "@artifact.md" }),
+      testApi.buildPiPromptArgs({ effectiveSkills: undefined, taskArg: "@artifact.md", taskText: "do the task" }),
       ["@artifact.md"],
     );
   });
 
-  it("buildPiPromptArgs omits separator for direct launches with skills", () => {
+  it("buildPiPromptArgs sends the skill and the task as one message", () => {
+    // pi sends each further CLI message only after the previous turn, and an auto-exit agent shuts
+    // down after its first turn: a skill sent as its own message would never reach the task's turn.
     assert.deepEqual(
-      testApi.buildPiPromptArgs({ effectiveSkills: "review", taskDelivery: "direct", taskArg: "do the task" }),
-      ["/skill:review", "do the task"],
+      testApi.buildPiPromptArgs({ effectiveSkills: "review", taskArg: "@artifact.md", taskText: "do the task" }),
+      ["/skill:review do the task"],
     );
+  });
+
+  it("buildPiPromptArgs names any further skills in the same message", () => {
+    const args = testApi.buildPiPromptArgs({
+      effectiveSkills: "review, lint,docs",
+      taskArg: "@artifact.md",
+      taskText: "do the task",
+    });
+    assert.equal(args.length, 1);
+    assert.match(args[0], /^\/skill:review /);
+    assert.match(args[0], /lint, docs/);
+    assert.match(args[0], /do the task$/);
   });
 
   it("lists visible agents from discovery", async () => {
@@ -1787,6 +1802,87 @@ describe("tmux.ts interpretExitSidecar", () => {
     assert.deepEqual(interpretExitSidecar(null), { reason: "done", exitCode: 0 });
   });
 });
+describe("tmux.ts exit recording", () => {
+  const { matchDoneMarker, takeExitCode } = __pollForExitTest__;
+
+  function runLaunch(command: string): { sessionFile: string; output: string } {
+    const dir = mkdtempSync(join(tmpdir(), "pi-exit-"));
+    const sessionFile = join(dir, "sessions", "s.jsonl");
+    const script = join(dir, "launch.sh");
+    writeFileSync(script, `#!/bin/bash\n${withExitRecording(command, sessionFile)}\n`);
+    const output = execFileSync("bash", [script], { encoding: "utf8" });
+    return { sessionFile, output };
+  }
+
+  it("records the agent's exit code in a file and prints the marker", () => {
+    const { sessionFile, output } = runLaunch("(exit 3)");
+    assert.equal(readFileSync(exitCodeFileFor(sessionFile), "utf8"), "3");
+    assert.match(output, /__SUBAGENT_DONE_3__/);
+    assert.equal(takeExitCode(sessionFile), 3);
+    assert.equal(existsSync(exitCodeFileFor(sessionFile)), false, "takeExitCode removes the file");
+    assert.equal(takeExitCode(sessionFile), null);
+  });
+
+  it("records the launch script's process id, which is dead once it has exited", () => {
+    const { sessionFile } = runLaunch("true");
+    assert.match(readFileSync(launchPidFileFor(sessionFile), "utf8"), /^\d+$/);
+    assert.equal(isLaunchAlive(sessionFile), false);
+    assert.equal(isLaunchAlive(sessionFile, () => true), true);
+  });
+
+  it("knows nothing about a launch that recorded no process id", () => {
+    assert.equal(isLaunchAlive(join(tmpdir(), "no-such-session.jsonl")), null);
+  });
+
+  it("clears the files a previous run of the same session left", () => {
+    const { sessionFile } = runLaunch("(exit 1)");
+    withExitRecording("true", sessionFile);
+    assert.equal(existsSync(exitCodeFileFor(sessionFile)), false);
+    assert.equal(existsSync(launchPidFileFor(sessionFile)), false);
+  });
+
+  // A pane id that doesn't exist: reading its screen fails, so only the files can end the poll.
+  const NO_PANE = "%999999";
+
+  it("pollForExit returns the exit code the launch script recorded", async () => {
+    const sessionFile = join(mkdtempSync(join(tmpdir(), "pi-poll-")), "s.jsonl");
+    writeFileSync(exitCodeFileFor(sessionFile), "4");
+    const result = await pollForExit(NO_PANE, new AbortController().signal, { interval: 5, sessionFile });
+    assert.deepEqual(result, { reason: "sentinel", exitCode: 4 });
+  });
+
+  it("pollForExit reports a launch script that died without an exit code as a failure", async () => {
+    const sessionFile = join(mkdtempSync(join(tmpdir(), "pi-poll-")), "s.jsonl");
+    const deadPid = spawnSync("true").pid;
+    writeFileSync(launchPidFileFor(sessionFile), String(deadPid));
+    const result = await pollForExit(NO_PANE, new AbortController().signal, { interval: 5, sessionFile });
+    assert.deepEqual(result, { reason: "gone", exitCode: 1 });
+  });
+
+  it("pollForExit keeps waiting while the launch script is alive", async () => {
+    const sessionFile = join(mkdtempSync(join(tmpdir(), "pi-poll-")), "s.jsonl");
+    writeFileSync(launchPidFileFor(sessionFile), String(process.pid));
+    const abort = new AbortController();
+    let ticks = 0;
+    await assert.rejects(
+      pollForExit(NO_PANE, abort.signal, {
+        interval: 5,
+        sessionFile,
+        onTick: () => {
+          if (++ticks === 5) abort.abort();
+        },
+      }),
+      /Abort/,
+    );
+  });
+
+  it("finds the done marker when a narrow pane wrapped it", () => {
+    assert.equal(matchDoneMarker("output\n__SUBAGENT_DO\nNE_0__\n$ "), 0);
+    assert.equal(matchDoneMarker("__SUBAGENT_DONE_12__"), 12);
+    assert.equal(matchDoneMarker("still running"), null);
+  });
+});
+
 describe("commands", () => {
   it("/subagent emits a spawn tool call for a known agent", () => {
     const { api, registeredCommands, sentUserMessages } = createMockExtensionApi();
@@ -2230,6 +2326,22 @@ describe("subagent interruption", () => {
     assert.equal(sentText, "do this then that");
   });
 
+  it("does not type into the pane of a subagent that has exited", () => {
+    const testApi = (subagentsModule as any).__test__;
+    let sent = false;
+    const result = testApi.steerSubagent(
+      makeRunning(),
+      "hi",
+      () => {
+        sent = true;
+      },
+      () => false,
+    );
+
+    assert.equal(sent, false);
+    assert.match(result.error, /has already exited/);
+  });
+
   it("returns an explicit error when steering delivery fails", () => {
     const testApi = (subagentsModule as any).__test__;
     const running = makeRunning();
@@ -2332,6 +2444,13 @@ describe("subagent interruption", () => {
     } finally {
       runningMap.clear();
     }
+  });
+
+  it("explains a run that ended without an exit code ahead of its last message", () => {
+    const testApi = (subagentsModule as any).__test__;
+    assert.match(testApi.withExitNote("gone", "partial answer"), /without recording an exit code[\s\S]*partial answer$/);
+    assert.equal(testApi.withExitNote("sentinel", "answer"), "answer");
+    assert.equal(testApi.withExitNote(undefined, "answer"), "answer");
   });
 
   it("formats exit code 130 as an ordinary failure", () => {
