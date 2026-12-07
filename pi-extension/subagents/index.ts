@@ -24,6 +24,9 @@ import {
   closeSurface,
   shellEscape,
   readScreen,
+  withExitRecording,
+  isLaunchAlive,
+  type PollResult,
 } from "./tmux.ts";
 
 import {
@@ -576,6 +579,15 @@ function resolveResultPresentation(
     : `Sub-agent "${name}" completed (${formatElapsed(result.elapsed)}).\n\n${result.summary}${sessionRef}`;
 }
 
+/** Says why a run that ended without an exit code is reported as failed, ahead of its last message. */
+function withExitNote(reason: PollResult["reason"] | undefined, summary: string): string {
+  if (reason !== "gone") return summary;
+  return (
+    "The sub-agent's launch script ended without recording an exit code (it was killed, or its " +
+    "pane was closed), so the run may be incomplete. Its last message:\n\n" + summary
+  );
+}
+
 /**
  * Result from running a single subagent.
  */
@@ -588,6 +600,8 @@ interface SubagentResult {
   sessionId?: string;
   claudeSessionId?: string;
   exitCode: number;
+  /** How the watcher saw the run end (see PollResult); absent when watching itself failed. */
+  exitReason?: PollResult["reason"];
   elapsed: number;
   error?: string;
   /** Provider/agent error message when auto-retry exhausted (overload, rate limit, etc.). */
@@ -875,24 +889,32 @@ function applySandboxToParts(
   }
 }
 
+/**
+ * The prompt arguments for a pi launch. Without skills, just the task: `@artifact.md` for
+ * artifact delivery, the task text for direct delivery.
+ *
+ * With skills, a single message, `/skill:<first> <task text>`, which pi expands to the skill
+ * followed by the task. It has to be one message: pi sends each further CLI message only after
+ * the previous turn ends, and an auto-exit agent shuts down when its first turn ends, so a skill
+ * sent as its own message either ran alone (before the task) or was dropped (after it). pi
+ * expands one skill per message, so any further skills are named for the agent to read itself.
+ */
 function buildPiPromptArgs(params: {
   effectiveSkills?: string;
-  taskDelivery: "direct" | "artifact";
   taskArg: string;
+  taskText: string;
 }): string[] {
-  const skillPrompts = (params.effectiveSkills ?? "")
+  const [first, ...rest] = (params.effectiveSkills ?? "")
     .split(",")
     .map((s) => s.trim())
-    .filter(Boolean)
-    .map((skill) => `/skill:${skill}`);
+    .filter(Boolean);
+  if (!first) return [params.taskArg];
 
-  const needsSeparator = params.taskDelivery === "artifact" && skillPrompts.length > 0;
-
-  return [
-    ...(needsSeparator ? [""] : []),
-    ...skillPrompts,
-    params.taskArg,
-  ];
+  const others =
+    rest.length > 0
+      ? `Also read and follow these skills from your available skills before you start: ${rest.join(", ")}.\n\n`
+      : "";
+  return [`/skill:${first} ${others}${params.taskText}`];
 }
 
 function activityLabel(activity: SubagentActivityState): string | undefined {
@@ -1000,8 +1022,19 @@ function steerSubagent(
   running: RunningSubagent,
   message: string,
   send: (surface: string, command: string) => void = sendCommand,
+  launchAlive: (sessionFile: string) => boolean | null = isLaunchAlive,
 ): { ok: true } | { error: string } {
   const flattened = message.replace(/\s*\n\s*/g, " ").trim();
+  // Once the agent has exited its pane is a plain shell prompt, and typing the message there would
+  // run it as a shell command.
+  if (launchAlive(running.sessionFile) === false) {
+    return {
+      error:
+        `Subagent "${running.name}" has already exited, so the message was not sent. ` +
+        `Its result arrives as a steer message within a few seconds; after that, ` +
+        `subagent_message with the same name resumes it.`,
+    };
+  }
   try {
     send(running.surface, flattened);
     return { ok: true };
@@ -1017,6 +1050,7 @@ function steerSubagent(
 function handleSubagentSteer(
   params: { name?: string; message?: string },
   send: (surface: string, command: string) => void = sendCommand,
+  launchAlive: (sessionFile: string) => boolean | null = isLaunchAlive,
 ) {
   const message = params.message?.trim();
   if (!message) {
@@ -1036,7 +1070,7 @@ function handleSubagentSteer(
   const now = Date.now();
   observeRunningSubagent(running, now);
 
-  const steer = steerSubagent(running, message, send);
+  const steer = steerSubagent(running, message, send, launchAlive);
   if ("error" in steer) {
     return {
       content: [{ type: "text" as const, text: steer.error }],
@@ -1140,6 +1174,7 @@ export const __test__ = {
   steerSubagent,
   handleSubagentSteer,
   resolveResultPresentation,
+  withExitNote,
   resolveResumeLaunchBehavior,
   runningSubagents,
   formatElapsed,
@@ -1271,7 +1306,7 @@ async function launchSubagent(
     cmdParts.push(shellEscape(params.task));
 
     const cdPrefix = effectiveCwd ? `cd ${shellEscape(effectiveCwd)} && ` : "";
-    const command = `${cdPrefix}${cmdParts.join(" ")}; echo '__SUBAGENT_DONE_'$?'__'`;
+    const command = withExitRecording(`${cdPrefix}${cmdParts.join(" ")}`, subagentSessionFile);
 
     const launchScriptName = `${(params.name || "subagent")
       .toLowerCase()
@@ -1403,8 +1438,8 @@ async function launchSubagent(
 
   for (const promptArg of buildPiPromptArgs({
     effectiveSkills,
-    taskDelivery: launchBehavior.taskDelivery,
     taskArg,
+    taskText: fullTask,
   })) {
     parts.push(shellEscape(promptArg));
   }
@@ -1414,7 +1449,7 @@ async function launchSubagent(
   const cdPrefix = effectiveCwd ? `cd ${shellEscape(effectiveCwd)} && ` : "";
 
   const piCommand = cdPrefix + envPrefix + parts.join(" ");
-  const command = `${piCommand}; echo '__SUBAGENT_DONE_'$?'__'`;
+  const command = withExitRecording(piCommand, subagentSessionFile);
   const launchScriptName = `${(params.name || "subagent")
     .toLowerCase()
     .replace(/[^a-z0-9\s-]/g, "")
@@ -1573,20 +1608,30 @@ async function watchSubagent(
       closeSurface(surface);
       runningSubagents.delete(running.id);
 
-      return { name, task, summary, exitCode: result.exitCode, elapsed, ...(sessionId ? { claudeSessionId: sessionId } : {}) };
+      return {
+        name,
+        task,
+        summary: withExitNote(result.reason, summary),
+        exitCode: result.exitCode,
+        exitReason: result.reason,
+        elapsed,
+        ...(sessionId ? { claudeSessionId: sessionId } : {}),
+      };
     }
 
     // Pi subagent result extraction
     let summary: string;
     if (existsSync(sessionFile)) {
       const allEntries = getNewEntries(sessionFile, 0);
-      summary =
+      summary = withExitNote(
+        result.reason,
         findLastAssistantMessage(allEntries) ??
-        (result.errorMessage
-          ? `Subagent error: ${result.errorMessage}`
-          : result.exitCode !== 0
-            ? `Sub-agent exited with code ${result.exitCode}`
-            : "Sub-agent exited without output");
+          (result.errorMessage
+            ? `Subagent error: ${result.errorMessage}`
+            : result.exitCode !== 0
+              ? `Sub-agent exited with code ${result.exitCode}`
+              : "Sub-agent exited without output"),
+      );
     } else {
       summary = result.errorMessage
         ? `Subagent error: ${result.errorMessage}`
@@ -1608,6 +1653,7 @@ async function watchSubagent(
       sessionFile,
       ...(subagentSessionId ? { sessionId: subagentSessionId } : {}),
       exitCode: result.exitCode,
+      exitReason: result.reason,
       elapsed,
       ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
       ...(stats ? { stats } : {}),
@@ -2212,7 +2258,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // operate where they did before.
         const resumeCdPrefix = loadout.cwd ? `cd ${shellEscape(loadout.cwd)} && ` : "";
 
-        const command = `${resumeCdPrefix}${resumeEnvPrefix}${parts.join(" ")}; echo '__SUBAGENT_DONE_'$?'__'`;
+        const command = withExitRecording(`${resumeCdPrefix}${resumeEnvPrefix}${parts.join(" ")}`, sessionPath);
         const launchScriptFile = join(
           artifactDir,
           "subagent-scripts",
@@ -2263,12 +2309,15 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             updateWidget();
 
             const allEntries = getNewEntries(sessionPath, entryCountBefore);
-            const summary = findLastAssistantMessage(allEntries) ??
-              (result.errorMessage
-                ? `Subagent error: ${result.errorMessage}`
-                : result.exitCode !== 0
-                  ? `Resumed session exited with code ${result.exitCode}`
-                  : "Resumed session exited without new output");
+            const summary = withExitNote(
+              result.exitReason,
+              findLastAssistantMessage(allEntries) ??
+                (result.errorMessage
+                  ? `Subagent error: ${result.errorMessage}`
+                  : result.exitCode !== 0
+                    ? `Resumed session exited with code ${result.exitCode}`
+                    : "Resumed session exited without new output"),
+            );
             const presentation = resolveResultPresentation(
               { ...result, summary, sessionFile: sessionPath, sessionId: resumedSessionId },
               name,

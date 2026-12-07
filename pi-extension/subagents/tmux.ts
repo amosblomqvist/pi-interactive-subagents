@@ -219,13 +219,16 @@ export function readScreen(surface: string, lines = 50): string {
 /**
  * Read the screen contents of a pane (async).
  */
-export async function readScreenAsync(surface: string, lines = 50): Promise<string> {
+export async function readScreenAsync(
+  surface: string,
+  lines = 50,
+  options: { joinWrapped?: boolean } = {},
+): Promise<string> {
   requireTmux();
-  const { stdout } = await execFileAsync(
-    "tmux",
-    ["capture-pane", "-p", "-t", surface, "-S", `-${Math.max(1, lines)}`],
-    { encoding: "utf8" },
-  );
+  const args = ["capture-pane", "-p", "-t", surface, "-S", `-${Math.max(1, lines)}`];
+  // -J joins lines the terminal soft-wrapped, so a narrow pane doesn't split a marker in two.
+  if (options.joinWrapped) args.push("-J");
+  const { stdout } = await execFileAsync("tmux", args, { encoding: "utf8" });
   return stdout;
 }
 
@@ -242,8 +245,11 @@ export function closeSurface(surface: string): void {
 
 export interface PollResult {
   /** How the subagent exited */
-  reason: "done" | "sentinel" | "error";
-  /** Shell exit code (from sentinel). 0 for file-based exits. */
+  reason: "done" | "sentinel" | "error" | "gone";
+  /**
+   * Shell exit code (from sentinel). 0 for file-based exits. 1 when the launch script died without
+   * recording one ("gone"): the run did not end normally, so it is not reported as a success.
+   */
   exitCode: number;
   /** Error message if reason is "error" (auto-retry exhausted, provider overload, etc.) */
   errorMessage?: string;
@@ -269,12 +275,94 @@ function interpretExitSidecar(data: any): PollResult {
   return { reason: "done", exitCode: 0 };
 }
 
-export const __pollForExitTest__ = { interpretExitSidecar };
+/** The file a launch script writes the agent's exit code to, next to its session file. */
+export function exitCodeFileFor(sessionFile: string): string {
+  return `${sessionFile}.exitcode`;
+}
+
+/** The file a launch script writes its own process id to, next to its session file. */
+export function launchPidFileFor(sessionFile: string): string {
+  return `${sessionFile}.pid`;
+}
 
 /**
- * Poll until the subagent exits. Checks for a `.exit` sidecar file first
- * (written by the error path), falling back to the terminal sentinel for
- * clean-completion and crash detection.
+ * Wraps a launch command so the script records its process id before the agent starts and, when
+ * the agent exits, writes its exit code to `exitCodeFileFor(sessionFile)` and prints the
+ * `__SUBAGENT_DONE_<code>__` marker. The exit-code file is what pollForExit relies on. The marker
+ * is a fallback: a narrow pane wraps it, and a shell prompt redrawn on resize can erase it. The
+ * process id tells a live agent from a script that died without writing its exit code. Removes
+ * any files a previous run of the same session left.
+ */
+export function withExitRecording(command: string, sessionFile: string): string {
+  const exitFile = exitCodeFileFor(sessionFile);
+  const pidFile = launchPidFileFor(sessionFile);
+  mkdirSync(dirname(exitFile), { recursive: true });
+  rmSync(exitFile, { force: true });
+  rmSync(pidFile, { force: true });
+  return (
+    `printf '%s' "$$" > ${shellEscape(pidFile)} 2>/dev/null; ` +
+    `${command}; __pi_subagent_rc=$?; ` +
+    `printf '%s' "$__pi_subagent_rc" > ${shellEscape(exitFile)} 2>/dev/null; ` +
+    `echo '__SUBAGENT_DONE_'$__pi_subagent_rc'__'`
+  );
+}
+
+/** Reads and removes the exit-code file; null while the agent still runs. */
+function takeExitCode(sessionFile: string): number | null {
+  const file = exitCodeFileFor(sessionFile);
+  if (!existsSync(file)) return null;
+  const code = parseInt(readFileSync(file, "utf8").trim(), 10);
+  rmSync(file, { force: true });
+  return Number.isNaN(code) ? 0 : code;
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error: any) {
+    return error?.code === "EPERM";
+  }
+}
+
+/**
+ * Whether the session's launch script (and so the agent it runs) is still running: true or false
+ * when the script recorded its process id, null when it didn't (launched by an older version, or
+ * not started yet).
+ */
+export function isLaunchAlive(
+  sessionFile: string,
+  alive: (pid: number) => boolean = isProcessAlive,
+): boolean | null {
+  const file = launchPidFileFor(sessionFile);
+  if (!existsSync(file)) return null;
+  const pid = parseInt(readFileSync(file, "utf8").trim(), 10);
+  return Number.isNaN(pid) ? null : alive(pid);
+}
+
+/** Finds the done marker in captured screen text, even when the terminal wrapped it. */
+function matchDoneMarker(screen: string): number | null {
+  const match = screen.replace(/\s+/g, "").match(/__SUBAGENT_DONE_(\d+)__/);
+  return match ? parseInt(match[1], 10) : null;
+}
+
+/**
+ * Polls in a row the launch script must be gone, with no exit code written, to count as exited.
+ * More than one, so a script that is writing its exit code as it ends isn't mistaken for a crash.
+ */
+const GONE_POLLS_TO_EXIT = 3;
+
+export const __pollForExitTest__ = {
+  interpretExitSidecar,
+  matchDoneMarker,
+  takeExitCode,
+  GONE_POLLS_TO_EXIT,
+};
+
+/**
+ * Poll until the subagent exits. In order: the `.exit` sidecar (the error path), the exit-code
+ * file the launch script writes, the done marker on screen, and the launch script having died
+ * without writing an exit code (killed by a signal).
  */
 export async function pollForExit(
   surface: string,
@@ -287,6 +375,7 @@ export async function pollForExit(
   },
 ): Promise<PollResult> {
   const start = Date.now();
+  let gonePolls = 0;
 
   for (;;) {
     if (signal.aborted) {
@@ -305,6 +394,22 @@ export async function pollForExit(
       } catch {}
     }
 
+    // The exit code the launch script recorded (see withExitRecording)
+    if (options.sessionFile) {
+      try {
+        const exitCode = takeExitCode(options.sessionFile);
+        if (exitCode !== null) return { reason: "sentinel", exitCode };
+      } catch {}
+    }
+
+    // The launch script died without writing an exit code
+    if (options.sessionFile) {
+      try {
+        gonePolls = isLaunchAlive(options.sessionFile) === false ? gonePolls + 1 : 0;
+        if (gonePolls >= GONE_POLLS_TO_EXIT) return { reason: "gone", exitCode: 1 };
+      } catch {}
+    }
+
     // Check Claude sentinel file (written by plugin Stop hook)
     if (options.sentinelFile) {
       try {
@@ -316,10 +421,10 @@ export async function pollForExit(
 
     // Slow path: read terminal screen for sentinel (crash detection)
     try {
-      const screen = await readScreenAsync(surface, 5);
-      const match = screen.match(/__SUBAGENT_DONE_(\d+)__/);
-      if (match) {
-        return { reason: "sentinel", exitCode: parseInt(match[1], 10) };
+      const screen = await readScreenAsync(surface, 20, { joinWrapped: true });
+      const exitCode = matchDoneMarker(screen);
+      if (exitCode !== null) {
+        return { reason: "sentinel", exitCode };
       }
     } catch {
       // Surface may have been destroyed — check if .exit file appeared in the meantime
