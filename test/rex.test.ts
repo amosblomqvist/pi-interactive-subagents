@@ -25,6 +25,7 @@ import {
   parseWaitOutput,
   pasteAndSubmit,
   planSpawn,
+  pruneOwnedBlocks,
   rebalanceNow,
   sanitizeLabel,
   spawnSubagentBlock,
@@ -289,6 +290,14 @@ describe("rex.ts spawning (FakeRex)", () => {
     await focusSubagentBlock(ctx, a.blockId);
     assert.equal(fake.floatingLayers()[0].state, null);
     assert.equal(fake.focused, a.blockId);
+  });
+
+  it("prunes ownership records of blocks that no longer exist", async () => {
+    const ctx = makeCtx(stateDir);
+    const a = await spawnSubagentBlock(ctx, spec("a"), { name: "a" });
+    registerOwnedBlock(stateDir, { blockId: "block:gone", group: "other", name: "x", pid: 1, createdAt: 0 });
+    assert.equal(await pruneOwnedBlocks(stateDir, 0), 1);
+    assert.deepEqual(listOwnedBlocks(stateDir).map((r) => r.blockId), [a.blockId]);
   });
 
   it("steers with one paste plus Enter, keeping newlines", async () => {

@@ -747,6 +747,23 @@ export async function closeSubagentBlock(ctx: GroupContext, blockId: string): Pr
   }
 }
 
+/**
+ * Forget ownership records whose blocks no longer exist anywhere (for example
+ * after a Rex session was killed). Best effort; never throws.
+ */
+export async function pruneOwnedBlocks(stateDir: string, minAgeMs = 60_000): Promise<number> {
+  let pruned = 0;
+  for (const rec of listOwnedBlocks(stateDir)) {
+    if (Date.now() - rec.createdAt < minAgeMs) continue;
+    const exists = await blockExists(rec.blockId).catch(() => true);
+    if (!exists) {
+      unregisterOwnedBlock(stateDir, rec.blockId);
+      pruned++;
+    }
+  }
+  return pruned;
+}
+
 /** Stop tracking a block (closed by the user, or lost) without closing anything. */
 export function forgetSubagentBlock(ctx: GroupContext, blockId: string): void {
   unregisterOwnedBlock(ctx.stateDir, blockId);

@@ -28,6 +28,7 @@ import {
   isRexAvailable,
   pasteAndSubmit,
   placedBlockIds,
+  pruneOwnedBlocks,
   readScreen,
   rexSetupHint,
   RexEventStream,
@@ -2318,6 +2319,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     getGroupContext(sessionId);
     if (!isMainSession()) return; // nested subagents don't reattach
     persistArtifactDir = getArtifactDir(ctx.sessionManager.getSessionDir(), sessionId);
+    void pruneOwnedBlocks(getStateDir()).catch(() => {});
     const reason = (event as any)?.reason ?? "startup";
     // Defer so pi finishes starting the session before results are delivered.
     setTimeout(() => {
