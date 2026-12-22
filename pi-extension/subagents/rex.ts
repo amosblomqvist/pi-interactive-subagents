@@ -358,7 +358,7 @@ export async function closeBlock(blockId: string): Promise<void> {
 }
 
 export async function blockExists(blockId: string): Promise<boolean> {
-  const r = await rex(["block", "inspect", blockId, "--json"]);
+  const r = await rex(["block", "inspect", "-s", blockId, blockId, "--json"]);
   if (r.code === 0) return true;
   if (/not.?found/i.test(r.stderr) || r.code === 3) return false;
   throw new RexError(`rex block inspect failed: ${cleanStderr(r.stderr)}`, r.code, r.stderr);
@@ -373,7 +373,7 @@ export interface ParentLocation {
 
 export async function resolveParent(blockId = process.env.REX_BLOCK ?? ""): Promise<ParentLocation> {
   if (!blockId) throw new Error(rexSetupHint());
-  const r = await rex(["block", "inspect", blockId, "--json"]);
+  const r = await rex(["block", "inspect", "-s", blockId, blockId, "--json"]);
   if (r.code !== 0) {
     throw new RexError(
       `Can't find this pi's Rex pane (${blockId}): ${cleanStderr(r.stderr) || `exit ${r.code}`}`,
@@ -832,7 +832,13 @@ export async function applyViewAction(ctx: GroupContext, action: ViewAction): Pr
     const view = await getView(ctx.parentBlockId);
     const owned = groupOwned(ctx);
     const blocks = orderedGroupBlocks(view, ctx, owned);
-    if (blocks.length === 0) return "No subagent panes are open.";
+    if (blocks.length === 0) {
+      if (action === "dock" || action === "float") {
+        ctx.group.mode = action === "dock" ? "docked" : "floating";
+        return `No subagent panes are open; new subagents will open ${action === "dock" ? "docked beside the main pane" : "in a floating layer"}.`;
+      }
+      return "No subagent panes are open.";
+    }
     const layers = groupFloatingLayers(view, ctx, owned);
 
     switch (action) {

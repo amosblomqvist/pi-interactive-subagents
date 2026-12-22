@@ -1,164 +1,91 @@
 /**
- * Integration test harness for pi-interactive-subagents.
+ * Integration test harness for pi-rex-subagents.
  *
- * Provides utilities to:
- * - Detect whether tmux is available
- * - Create isolated test environments with test agent definitions
- * - Start real pi sessions in tmux panes
- * - Poll for file creation and screen output
- * - Clean up panes and temp files after tests
+ * Every test file works in its own scratch Rex session (`rex new`), never in
+ * the window you run the tests from, and kills it afterwards. It provides:
+ * - Rex detection
+ * - isolated test projects with the test agent definitions
+ * - real pi sessions started in their own Rex tab, with this working tree's
+ *   extension loaded via `pi -ne -e <path>`
+ * - polling for screen output and files
  */
 import { execFileSync } from "node:child_process";
-import {
-  mkdtempSync,
-  mkdirSync,
-  cpSync,
-  readdirSync,
-  rmSync,
-  existsSync,
-  readFileSync,
-  unlinkSync,
-} from "node:fs";
-import { join, resolve, dirname } from "node:path";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
-import {
-  isMuxAvailable,
-  createSurface,
-  createSurfaceSplit,
-  sendCommand,
-  sendLongCommand,
-  readScreen,
-  readScreenAsync,
-  closeSurface,
-  shellEscape,
-} from "../../pi-extension/subagents/tmux.ts";
-
-// Re-export tmux primitives for tests
-export {
-  createSurface,
-  createSurfaceSplit,
-  sendCommand,
-  sendLongCommand,
-  readScreen,
-  readScreenAsync,
-  closeSurface,
-  shellEscape,
-};
-
-// ── Paths ──
+import { isRexAvailable, rexBinary } from "../../pi-extension/subagents/rex.ts";
+import { buildLaunchScript } from "../../pi-extension/subagents/index.ts";
 
 const HARNESS_DIR = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = resolve(HARNESS_DIR, "../..");
 const TEST_AGENTS_SRC = join(HARNESS_DIR, "agents");
 
 /**
- * Absolute path to the extension source in the working tree.
- *
- * Integration tests must exercise the code on the current branch — NOT the
- * version installed as a pi-package under `~/.pi/agent/git/...` or the project
- * mirror under `.pi/git/...`, which stays pinned to the last released tag.
- *
- * We force-load this file via `pi -ne -e <path>` in startPi() below so local
- * edits are always the code under test, regardless of what pi-packages are
- * installed on the host.
+ * The extension source in the working tree. Tests force-load it with
+ * `pi -ne -e <path>` so they exercise this branch, not an installed package.
  */
-const EXTENSION_SOURCE = join(PROJECT_ROOT, "pi-extension", "subagents", "index.ts");
+export const EXTENSION_SOURCE = join(PROJECT_ROOT, "pi-extension", "subagents", "index.ts");
 
-// ── Configuration ──
+/** Model used for integration tests. Override with PI_TEST_MODEL. */
+export const TEST_MODEL = process.env.PI_TEST_MODEL ?? "anthropic/claude-haiku-5-5";
 
-/** Model used for integration tests. Override with PI_TEST_MODEL env var. */
-export const TEST_MODEL = process.env.PI_TEST_MODEL ?? "anthropic/claude-haiku-4-5";
+/** Per-test timeout in ms. Override with PI_TEST_TIMEOUT. */
+export const PI_TIMEOUT = Number(process.env.PI_TEST_TIMEOUT ?? "180000");
 
-/** Per-test timeout in ms. Override with PI_TEST_TIMEOUT env var. */
-export const PI_TIMEOUT = Number(process.env.PI_TEST_TIMEOUT ?? "120000");
-
-// ── Backend detection ──
-
-/**
- * Detect whether tmux is available in the current environment.
- * Returns ["tmux"] or [].
- */
-export function getAvailableBackends(): string[] {
-  return isMuxAvailable() ? ["tmux"] : [];
+export function rexAvailable(): boolean {
+  return isRexAvailable();
 }
 
-export function focusSurface(surface: string): void {
-  execFileSync("tmux", ["select-pane", "-t", surface], { encoding: "utf8" });
+export function rex(args: string[]): string {
+  return execFileSync(rexBinary(), args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 }
 
-export function getFocusedSurface(): string | null {
-  try {
-    const panes = execFileSync("tmux", ["list-panes", "-F", "#{pane_id} #{pane_active}"], {
-      encoding: "utf8",
-    });
-    const activeLine = panes.split("\n").find((line) => line.endsWith(" 1"));
-    return activeLine?.split(" ")[0] ?? null;
-  } catch {
-    return null;
-  }
+export function rexJson<T = any>(args: string[]): T {
+  return JSON.parse(rex(args));
 }
 
-export async function waitForFocusedSurface(
-  surface: string,
-  timeout: number = PI_TIMEOUT,
-): Promise<void> {
-  const start = Date.now();
-  while (Date.now() - start < timeout) {
-    if (getFocusedSurface() === surface) return;
-    await sleep(200);
-  }
-
-  throw new Error(
-    `Timeout (${timeout}ms) waiting for focused tmux pane ${surface}; ` +
-      `current focus is ${getFocusedSurface() ?? "unknown"}`,
-  );
+export function api<T = any>(target: string, method: string, params: object): T {
+  return rexJson(["api", "call", "-s", target, method, JSON.stringify(params)]);
 }
 
-// ── Test environment ──
+// ── Scratch session ──
 
 export interface TestEnv {
-  /** Temp directory serving as the test project root */
+  /** Temp project root (has .pi/agents with the test agents). */
   dir: string;
-  /** Panes created during the test (cleaned up automatically) */
-  surfaces: string[];
-  /** Temp files to clean up */
+  /** Scratch Rex session for this test file. */
+  sessionId: string;
+  /** The scratch session's first block (an idle shell). */
+  homeBlock: string;
   tempFiles: string[];
 }
 
-/**
- * Create an isolated test environment with test agent definitions.
- * The temp dir has `.pi/agents/` containing copies of all test agents.
- */
-export function createTestEnv(): TestEnv {
+export function createTestEnv(label = "pi-rex-subagents-test"): TestEnv {
   const dir = mkdtempSync(join(tmpdir(), "pi-integ-"));
   const agentsDir = join(dir, ".pi", "agents");
   mkdirSync(agentsDir, { recursive: true });
-
-  // Copy test agent definitions into the project-local agents dir
   if (existsSync(TEST_AGENTS_SRC)) {
     for (const file of readdirSync(TEST_AGENTS_SRC)) {
-      if (file.endsWith(".md")) {
-        cpSync(join(TEST_AGENTS_SRC, file), join(agentsDir, file));
-      }
+      if (file.endsWith(".md")) cpSync(join(TEST_AGENTS_SRC, file), join(agentsDir, file));
     }
   }
-
-  return { dir, surfaces: [], tempFiles: [] };
+  const created = rexJson(["new", `${label}-${uniqueId()}`, "--json", "--", "/bin/sh", "-c", "exec sleep 86400"]);
+  return {
+    dir,
+    sessionId: created.session_id,
+    homeBlock: created.initial_windows[0].block_ids[0],
+    tempFiles: [],
+  };
 }
 
-/**
- * Clean up all resources created during the test.
- */
 export function cleanupTestEnv(env: TestEnv): void {
-  for (const surface of env.surfaces) {
+  try {
+    rex(["kill", env.sessionId]);
+  } catch {}
+  for (const f of env.tempFiles) {
     try {
-      closeSurface(surface);
-    } catch {}
-  }
-  for (const file of env.tempFiles) {
-    try {
-      unlinkSync(file);
+      rmSync(f, { force: true });
     } catch {}
   }
   try {
@@ -166,151 +93,175 @@ export function cleanupTestEnv(env: TestEnv): void {
   } catch {}
 }
 
-/**
- * Create a surface and register it for automatic cleanup.
- */
-export function createTrackedSurface(env: TestEnv, name: string): string {
-  const surface = createSurface(name);
-  env.surfaces.push(surface);
-  return surface;
+export function trackTempFile(env: TestEnv, path: string): void {
+  env.tempFiles.push(path);
 }
 
-export function createTrackedSurfaceSplit(
-  env: TestEnv,
-  name: string,
-  direction: "left" | "right" | "up" | "down",
-  fromSurface?: string,
-): string {
-  const surface = createSurfaceSplit(name, direction, fromSurface);
-  env.surfaces.push(surface);
-  return surface;
-}
-
-/**
- * Remove a surface from tracking (after manual close).
- */
-export function untrackSurface(env: TestEnv, surface: string): void {
-  env.surfaces = env.surfaces.filter((s) => s !== surface);
-}
-
-// ── Pi session management ──
-
-/**
- * Start a pi session in a mux surface with the subagents extension loaded.
- * Returns immediately — the pi process runs asynchronously in the surface.
- *
- * The command ends with a sentinel so we can detect when pi exits:
- *   `pi ...; echo '__TEST_DONE_'$?'__'`
- */
-export function startPi(
-  surface: string,
-  testDir: string,
-  task: string,
-  opts?: { model?: string; extraArgs?: string },
-): void {
-  const model = opts?.model ?? TEST_MODEL;
-  const extra = opts?.extraArgs ?? "";
-
-  // Force pi to load the working-tree extension (not an installed pi-package
-  // snapshot). `-ne` disables extension auto-discovery, `-e <path>` loads the
-  // current branch's source directly. Without this, the tests silently run
-  // against whatever version is checked out under `~/.pi/agent/git/...`.
-  const cmd = [
-    `cd ${shellEscape(testDir)} &&`,
-    `pi`,
-    `-ne`,
-    `-e ${shellEscape(EXTENSION_SOURCE)}`,
-    `--model ${shellEscape(model)}`,
-    extra,
-    shellEscape(task),
-  ]
-    .filter(Boolean)
-    .join(" ");
-
-  sendLongCommand(surface, `${cmd}; echo '__TEST_DONE_'$?'__'`, {
-    scriptPath: join(testDir, `test-launch-${Date.now()}.sh`),
+/** Open a new tab in the scratch session running `argv` (kept open after exit). */
+export function openTab(env: TestEnv, label: string, argv: string[]): string {
+  const r = api(env.sessionId, "session.new_window", {
+    label,
+    focus: true,
+    layout: { block: { flavor: "com.superlogical.terminal.shell", label, options: { command: argv, exit: { on_completion: false } } } },
   });
+  return r.block_ids[0];
 }
 
-// ── Polling helpers ──
-
 /**
- * Poll until a regex pattern appears in the surface's screen output.
- * Throws on timeout with the last screen contents for debugging.
+ * Start pi with this working tree's extension in a new tab of the scratch
+ * session. Returns the pi block's ID. The tab stays open after pi exits.
  */
-export async function waitForScreen(
-  surface: string,
-  pattern: RegExp,
-  timeout: number = PI_TIMEOUT,
-  lines: number = 200,
-): Promise<string> {
-  const start = Date.now();
-  while (Date.now() - start < timeout) {
+export function startPi(env: TestEnv, task: string, opts?: { model?: string; label?: string; sessionId?: string }): string {
+  const script = buildLaunchScript({
+    header: ["integration test parent pi"],
+    env: {},
+    path: process.env.PATH,
+    cwd: env.dir,
+    argv: [
+      "pi",
+      "-ne",
+      "-e",
+      EXTENSION_SOURCE,
+      "--model",
+      opts?.model ?? TEST_MODEL,
+      ...(opts?.sessionId ? ["--session-id", opts.sessionId] : []),
+      task,
+    ],
+    exitCodeFile: join(env.dir, `parent-${uniqueId()}.code`),
+    pidFile: join(env.dir, `parent-${uniqueId()}.pid`),
+  });
+  const scriptPath = join(env.dir, `parent-${uniqueId()}.sh`);
+  writeFileSync(scriptPath, script, { mode: 0o755 });
+  return openTab(env, opts?.label ?? "parent", ["/bin/bash", scriptPath]);
+}
+
+// ── Inspection ──
+
+/** Text of every assistant message in the pi session with this ID (searched under ~/.pi/agent/sessions). */
+export function assistantText(sessionId: string): string {
+  const root = join(process.env.PI_CODING_AGENT_DIR ?? join(process.env.HOME ?? "", ".pi", "agent"), "sessions");
+  const out: string[] = [];
+  if (!existsSync(root)) return "";
+  for (const dir of readdirSync(root)) {
+    const d = join(root, dir);
+    let files: string[] = [];
     try {
-      const screen = await readScreenAsync(surface, lines);
-      if (pattern.test(screen)) return screen;
-    } catch {}
-    await sleep(2000);
+      files = readdirSync(d).filter((f) => f.endsWith(`_${sessionId}.jsonl`));
+    } catch {
+      continue;
+    }
+    for (const f of files) {
+      for (const line of readFileSync(join(d, f), "utf8").split("\n")) {
+        try {
+          const e = JSON.parse(line);
+          if (e.type === "message" && e.message?.role === "assistant") {
+            for (const c of e.message.content ?? []) if (c.type === "text") out.push(c.text);
+          }
+        } catch {}
+      }
+    }
   }
-
-  let finalScreen = "";
-  try {
-    finalScreen = readScreen(surface, lines);
-  } catch {}
-  throw new Error(
-    `Timeout (${timeout}ms) waiting for pattern ${pattern}.\nLast screen:\n${finalScreen.slice(-1000)}`,
-  );
+  return out.join("\n");
 }
 
-/**
- * Poll until a file exists and optionally matches a content pattern.
- * Returns the file content on success.
- */
-export async function waitForFile(
-  path: string,
-  timeout: number = PI_TIMEOUT,
-  contentPattern?: RegExp,
-): Promise<string> {
+/** subagent_result messages delivered into the pi session with this ID. */
+export function deliveredResults(sessionId: string): any[] {
+  const root = join(process.env.PI_CODING_AGENT_DIR ?? join(process.env.HOME ?? "", ".pi", "agent"), "sessions");
+  const out: any[] = [];
+  if (!existsSync(root)) return out;
+  for (const dir of readdirSync(root)) {
+    let files: string[] = [];
+    try {
+      files = readdirSync(join(root, dir)).filter((f) => f.endsWith(`_${sessionId}.jsonl`));
+    } catch {
+      continue;
+    }
+    for (const f of files) {
+      for (const line of readFileSync(join(root, dir, f), "utf8").split("\n")) {
+        try {
+          const e = JSON.parse(line);
+          if (e.type === "custom_message" && e.customType === "subagent_result") out.push(e);
+        } catch {}
+      }
+    }
+  }
+  return out;
+}
+
+export async function waitForAssistant(sessionId: string, pattern: RegExp, timeout = PI_TIMEOUT): Promise<string> {
+  return waitFor(() => {
+    const t = assistantText(sessionId);
+    return pattern.test(t) ? t : null;
+  }, timeout, `assistant text ${pattern}`);
+}
+
+export function readScreen(block: string): string {
+  try {
+    return rex(["capture", "-s", block, "-b", block, "--trim"]);
+  } catch {
+    return "";
+  }
+}
+
+export function view(env: TestEnv): any {
+  return api(env.sessionId, "session.view", {});
+}
+
+export function floatingLayers(env: TestEnv): any[] {
+  return view(env).windows.flatMap((w: any) => w.layers.filter((l: any) => l.kind === "floating"));
+}
+
+export function leaves(node: any): string[] {
+  if (!node) return [];
+  if (node.block_id) return [node.block_id];
+  if (node.split) return [...leaves(node.split.before), ...leaves(node.split.after)];
+  return [];
+}
+
+export function blockExists(block: string): boolean {
+  try {
+    rex(["block", "inspect", "-s", block, block, "--json"]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// ── Polling ──
+
+export async function waitFor<T>(fn: () => T | null | undefined | false, timeout = PI_TIMEOUT, what = "condition"): Promise<T> {
   const start = Date.now();
   while (Date.now() - start < timeout) {
-    if (existsSync(path)) {
-      const content = readFileSync(path, "utf8");
-      if (!contentPattern || contentPattern.test(content)) return content;
-    }
-    await sleep(2000);
+    const v = fn();
+    if (v) return v;
+    await sleep(1000);
   }
-  throw new Error(
-    `Timeout (${timeout}ms) waiting for file: ${path}` +
-      (contentPattern ? ` matching ${contentPattern}` : ""),
-  );
+  throw new Error(`Timeout (${timeout}ms) waiting for ${what}`);
 }
 
-/**
- * Wait for the pi process in a surface to exit (sentinel detection).
- * Returns the exit code.
- */
-export async function waitForPiExit(
-  surface: string,
-  timeout: number = PI_TIMEOUT,
-): Promise<number> {
-  const screen = await waitForScreen(surface, /__TEST_DONE_(\d+)__/, timeout);
-  const match = screen.match(/__TEST_DONE_(\d+)__/);
-  return match ? parseInt(match[1], 10) : -1;
+export async function waitForScreen(block: string, pattern: RegExp, timeout = PI_TIMEOUT): Promise<string> {
+  try {
+    return await waitFor(() => {
+      const s = readScreen(block);
+      return pattern.test(s) ? s : null;
+    }, timeout, `pattern ${pattern}`);
+  } catch (e: any) {
+    throw new Error(`${e.message}\nLast screen:\n${readScreen(block).slice(-1500)}`);
+  }
 }
 
-// ── Utilities ──
+export async function waitForFile(path: string, timeout = PI_TIMEOUT, contentPattern?: RegExp): Promise<string> {
+  return waitFor(() => {
+    if (!existsSync(path)) return null;
+    const content = readFileSync(path, "utf8");
+    return !contentPattern || contentPattern.test(content) ? content : null;
+  }, timeout, `file ${path}`);
+}
 
 export function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  return new Promise((r) => setTimeout(r, ms));
 }
 
 export function uniqueId(): string {
-  return Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
-}
-
-/**
- * Register a temp file for cleanup.
- */
-export function trackTempFile(env: TestEnv, path: string): void {
-  env.tempFiles.push(path);
+  return Math.random().toString(36).slice(2, 8) + Date.now().toString(36);
 }

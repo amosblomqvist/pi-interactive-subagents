@@ -526,6 +526,11 @@ function formatTokens(n: number): string {
  */
 function contextWindowFor(model: string | null | undefined): number | undefined {
   if (!model) return undefined;
+  // Prefer pi's model registry (exact context size for the installed catalog).
+  try {
+    const known = (latestCtx as any)?.modelRegistry?.getAll?.()?.find?.((m: any) => m?.id === model);
+    if (known && typeof known.contextWindow === "number" && known.contextWindow > 0) return known.contextWindow;
+  } catch {}
   const m = model.toLowerCase();
   if (m.includes("claude")) return 200_000;
   if (m.includes("gpt-4.1") || m.includes("gpt-4o")) return 128_000;
@@ -1498,13 +1503,14 @@ async function launchSubagent(
       ],
       env: { PI_CLAUDE_SENTINEL: sentinelFile, ...groupEnv(sessionId) },
       path: process.env.PATH,
-      cwd: effectiveCwd,
+      // Rex starts blocks in $HOME unless told otherwise; run where the parent runs.
+      cwd: effectiveCwd ?? ctx.cwd,
       argv,
       exitCodeFile,
       pidFile,
     });
 
-    const block = await openSubagentBlock({ sessionId, name: subagentName, scriptFile, script, cwd: effectiveCwd });
+    const block = await openSubagentBlock({ sessionId, name: subagentName, scriptFile, script, cwd: effectiveCwd ?? ctx.cwd });
 
     const running: RunningSubagent = {
       id,
@@ -1563,7 +1569,7 @@ async function launchSubagent(
     identity: identityInSystemPrompt ? identity : null,
     spawnable: agentDefs?.subagentAgents ?? null,
     autoExit: agentDefs?.autoExit ?? false,
-    cwd: effectiveCwd ?? null,
+    cwd: effectiveCwd ?? ctx.cwd,
     agentDir: resolvedAgentDir,
     childExtensions: toolAllowlist ? [...extConfig.childExtensions] : null,
   };
@@ -1630,13 +1636,13 @@ async function launchSubagent(
     ],
     env,
     path: process.env.PATH,
-    cwd: effectiveCwd,
+    cwd: effectiveCwd ?? ctx.cwd,
     argv: parts,
     exitCodeFile,
     pidFile,
   });
 
-  const block = await openSubagentBlock({ sessionId, name: subagentName, scriptFile, script, cwd: effectiveCwd });
+  const block = await openSubagentBlock({ sessionId, name: subagentName, scriptFile, script, cwd: effectiveCwd ?? ctx.cwd });
 
   const running: RunningSubagent = {
     id,
@@ -2866,7 +2872,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           env,
           path: process.env.PATH,
           // Resume in the subagent's original cwd so its tools operate where they did before.
-          cwd: loadout.cwd,
+          cwd: loadout.cwd ?? ctx.cwd,
           argv: parts,
           exitCodeFile,
           pidFile,
@@ -2881,7 +2887,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
         let block: { blockId: string; layerId: string | null };
         try {
-          block = await openSubagentBlock({ sessionId, name, scriptFile: launchScriptFile, script, cwd: loadout.cwd });
+          block = await openSubagentBlock({ sessionId, name, scriptFile: launchScriptFile, script, cwd: loadout.cwd ?? ctx.cwd });
         } catch (err: any) {
           const msg = `Failed to open a Rex pane to resume "${name}": ${err?.message ?? String(err)}`;
           return { content: [{ type: "text" as const, text: msg }], details: { error: msg } };

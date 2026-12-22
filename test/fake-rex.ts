@@ -226,7 +226,7 @@ export class FakeRex {
         return { code: 0, stdout: JSON.stringify(out), stderr: "" };
       }
       if (args[0] === "block" && args[1] === "inspect") {
-        const id = args[2];
+        const id = args[args.length - 2];
         const hit = this.findNode(id);
         if (!hit) return { code: 3, stdout: "", stderr: `Error: block target "${id}" not found` };
         return {

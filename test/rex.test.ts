@@ -717,3 +717,26 @@ describe("finishing subagents", () => {
     assert.ok(lines[0].includes("1 failed"));
   });
 });
+
+describe("view actions with no panes", () => {
+  it("dock/float with nothing open still switch the mode for the next spawn", async () => {
+    const fake = new FakeRex();
+    const restore = __setRexRunner(fake.runner);
+    const d = tmp();
+    try {
+      const ctx = makeCtx(d);
+      assert.match(await applyViewAction(ctx, "dock"), /new subagents will open docked/);
+      assert.equal(ctx.group.mode, "docked");
+      const a = await spawnSubagentBlock(ctx, spec("a"), { name: "a" });
+      assert.deepEqual(fake.leaves(fake.windows[0].layers[0].layout), ["block:main", a.blockId]);
+      await closeSubagentBlock(ctx, a.blockId);
+      await applyViewAction(ctx, "float");
+      assert.equal(ctx.group.mode, "floating");
+      await spawnSubagentBlock(ctx, spec("b"), { name: "b" });
+      assert.equal(fake.floatingLayers().length, 1);
+    } finally {
+      restore();
+      rmSync(d, { recursive: true, force: true });
+    }
+  });
+});
