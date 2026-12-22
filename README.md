@@ -1,40 +1,47 @@
-# pi-interactive-subagents
+# pi-rex-subagents
 
-Async subagents for [pi](https://github.com/badlogic/pi-mono), running in tmux panes. Spawn a sub-agent, keep working in the main session, and get the result steered back when it finishes. Fully non-blocking.
+Async subagents for [pi](https://pi.dev), running in [Rex](https://www.superlogical.com/rex) panes. Spawn a sub-agent, keep working in the main session, and get the result steered back when it finishes. Fully non-blocking.
 
-**tmux-only fork.** See [Acknowledgements](#acknowledgements) for the upstream project, which also supports cmux, zellij, and WezTerm.
+This is a Rex-only port of [pi-interactive-subagents](https://github.com/amosblomqvist/pi-interactive-subagents). See [Acknowledgements](#acknowledgements).
 
 ## How it works
 
-`subagent()` returns immediately. The sub-agent runs in its own tmux pane — a right split off the parent pi pane, so pane creation never steals keyboard focus. A live widget above the input tracks every running sub-agent, and when one finishes, its result is steered into the main session as a notification that triggers a new turn.
+`subagent()` returns immediately. Each sub-agent runs in its own Rex terminal block. All sub-agents of a pi session share **one floating layer** in that session's window, side by side in equal columns. Your main pi pane is never split or resized, and spawning never moves focus. A live widget above the input tracks every running sub-agent. When one finishes, its result is steered into the main session as a message that starts a new turn.
 
 ```
 ╭─ Subagents ──────────────────────────── 2 running ─╮
-│ 00:23  scout      active · bash 7m                 │
-│ 00:45  scout-2    waiting 2m                       │
+│ ⟳ 00:23  scout (scout)        active · bash 7s     │
+│ ○ 00:45  scout-2 (scout)      waiting 2m           │
 ╰────────────────────────────────────────────────────╯
 ```
 
-Spawn several in parallel — they run concurrently and steer results back independently as each finishes.
+- **Layout.** The first spawn creates the floating layer. Later spawns add columns to it, or rows with `layout.direction: "rows"`. Columns are re-evened after every spawn and exit (debounced, best effort, and only for panes this extension created). A sub-agent that spawns its own children puts them in the same layer. If you minimize the layer, new spawns leave it minimized. Anything you move, resize or dock stays where you put it. When the last sub-agent pane closes, the layer goes away.
+- **Panes are tracked by full block ID.** Each pane is labelled with the sub-agent's name, but the label is only for display. You can pop a single sub-agent out of the layer and it keeps working.
+- **Finishing.** On success the result is collected and the pane closes. On failure (nonzero exit, or a provider error after retries) the failure is reported and the pane stays open so you can read it. The widget marks it failed, and `/subagents-clear` closes failed panes. A failed sub-agent counts as finished and never blocks its parent. Closing a pane by hand reports that sub-agent as **cancelled**.
+- **Exit detection** uses `rex wait` on the block. The launch script also writes its exit code to a sidecar file, so the result survives even when nobody was watching.
+- **/reload and pi restarts.** The main session persists its running sub-agents (block, layer, session file, start time, activity file) under its session ID. On shutdown it stops watching but leaves them running. On the next `session_start` it reattaches: widget, steering, questions and results all come back. A result that arrived while pi was away is delivered exactly once. After `/reload` it can start a turn; after a restart it is shown without starting one. If a block is gone and no exit was recorded, the sub-agent is reported as **lost** and stays resumable by name. Sub-agents that spawn children still close those children when they exit.
 
-Panes are kept evenly sized: the extension re-applies an `even-horizontal` layout after every spawn and exit (debounced). The layout is a single constant, `SUBAGENT_TMUX_LAYOUT` in `pi-extension/subagents/tmux.ts` — change it to any named tmux layout (`main-vertical`, `tiled`, …).
+## Commands
 
-If your shell startup is slow and launch commands get dropped before the prompt is ready, raise the delay:
-
-```bash
-export PI_SUBAGENT_SHELL_READY_DELAY_MS=2500   # default: 500
-```
+| Command | What it does |
+| --- | --- |
+| `/subagent <agent> [task]` | Spawn a sub-agent directly |
+| `/subagents-view minimize` | Minimize the sub-agent layer (programs keep running) |
+| `/subagents-view restore` | Bring it back |
+| `/subagents-view enlarge` | Toggle between near-full-window and the previous size |
+| `/subagents-view dock` | Move all sub-agents into the tiled layout beside the main pane (stacked). Spawns while docked join the docked group |
+| `/subagents-view float` | Put them all back into one floating layer |
+| `/subagent-focus <name>` | Restore the layer if it is minimized, then focus that sub-agent (autocompletes running names) |
+| `/subagents-clear` | Close the panes of failed sub-agents |
 
 ## Tools
 
 | Tool | Description |
 | --- | --- |
-| `subagent` | Spawn a sub-agent in a dedicated tmux pane (async) |
-| `subagent_message` | Message a sub-agent by name — steers it if running, resumes its session if finished |
+| `subagent` | Spawn a sub-agent in its own Rex pane (async) |
+| `subagent_message` | Message a sub-agent by name. Steers it if it is running, resumes its session if it has finished |
 | `subagents_list` | List available agent definitions |
 | `ask_question` | *(sub-agent sessions only)* Ask the orchestrator a question and wait for the reply |
-
-There is also a `/subagent <agent> <task>` command for spawning directly.
 
 ### Spawning
 
@@ -47,9 +54,9 @@ subagent({ agent: "worker", name: "dark-mode", task: "Implement the dark mode to
 | --------- | ---- | ------- | ----------- |
 | `agent` | string | required | Which agent to spawn (must be known and permitted) |
 | `task` | string | required | Task prompt |
-| `name` | string | agent name | Display name for the pane and widget. Must be unique — duplicates are auto-suffixed (`scout`, `scout-2`, …) |
+| `name` | string | agent name | Display name for the pane and widget. Names are unique, and duplicates get a suffix (`scout`, `scout-2`, …) |
 | `model` | string | agent's model | Override the model for this spawn |
-| `cwd` | string | agent's `cwd` | Working directory (see [Role folders](#role-folders)) |
+| `cwd` | string | agent's `cwd`, else the parent's cwd | Working directory (see [Role folders](#role-folders)) |
 
 ### Messaging
 
@@ -59,38 +66,36 @@ subagent({ agent: "worker", name: "dark-mode", task: "Implement the dark mode to
 subagent_message({ name: "scout", message: "Also check the auth middleware" });
 ```
 
-- **Running** — the message is typed into the live pane (newlines flattened) and picked up at the next turn boundary. The call returns immediately; the eventual completion still arrives as a steer message.
-- **Finished** — the session is resumed with the message as the follow-up task, like a fresh spawn: fire-and-forget, always autonomous, result steered back later. The resumed run reclaims its original name.
+- **Running.** The message is pasted into the live pane as one bracketed paste, newlines included, then submitted. It arrives as a single message, and the eventual completion still comes back as a steer message.
+- **Finished.** The session is resumed with the message as the follow-up task, like a fresh spawn: fire-and-forget, always autonomous, with the result steered back later. A failed sub-agent's old pane is replaced.
 
-Every spawn records name → session file in `artifacts/<sessionId>/subagent-registry.json`, so names stay addressable across pi restarts. A nested sub-agent that spawns children gets its own registry keyed by its own session id. Resume is refused with a clear error (listing known names) if the name isn't registered, the session file is gone, or the session predates sandboxed resume.
-
-**Resume replays the original sandbox.** At spawn time the fully-resolved loadout — tool allowlist, backing extensions, model, thinking level, system prompt, spawn whitelist, cwd — is snapshotted to `<session>.loadout.json`. Resume rebuilds the exact same restricted process from that snapshot rather than relaunching unrestricted.
+Every spawn records name → session file in `artifacts/<sessionId>/subagent-registry.json`, so names stay addressable across pi restarts. **Resume replays the original sandbox** from `<session>.loadout.json`: tool allowlist, backing extensions, `childExtensions`, model, thinking level, system prompt, spawn whitelist and cwd.
 
 ### ask_question
 
-A sub-agent can ask its orchestrator a single freeform question when requirements are ambiguous or a decision materially affects the work. The session **stays open** (parked as `waiting`) instead of exiting; the parent is notified with the sub-agent's name, replies via `subagent_message({ name, message })`, and the reply arrives as the sub-agent's next turn. Parallel questions are supported — each waiting sub-agent has its own name.
+A sub-agent can ask its orchestrator one freeform question. The session **stays open** (parked as `waiting`). The parent is notified with the sub-agent's name and replies with `subagent_message({ name, message })`. The reply arrives as the sub-agent's next turn.
 
-If the reply arrives while the sub-agent is still mid-turn, it is absorbed into the current turn — either way the question is marked answered and the session exits normally when the work is done. If the parent never replies, the pane stays open until a human closes it. Only available inside sub-agent sessions.
+While the question is unanswered, the sub-agent reports its own [program status](https://www.superlogical.com/rex/docs/build/program-status) record (`id=pi-subagent.question`, `state=blocked`, `kind=question`, with the question's first line as the message), so Rex shows the pane as needing attention. The record clears as soon as an answer arrives by any route. pi's own working/done/error status (its root record) is untouched.
 
 ## Bundled agents
 
-| Agent | Model | Tools | Role |
-| ----- | ----- | ----- | ---- |
-| **scout** | `openrouter/z-ai/glm-5.3` | `read`, `grep`, `find`, `ls` | Fast read-only codebase recon |
-| **researcher** | `openrouter/z-ai/glm-5.3` | `web_search`, `web_fetch`, `safe_bash` | Web research, synthesized into a sourced brief |
-| **worker** | `openrouter/z-ai/glm-5.3` | `read`, `write`, `edit`, `bash`, `web_search`, `web_fetch` + spawning | General implementer; may spawn `scout` and `researcher` |
+| Agent | Model | Thinking | Tools | Role |
+| ----- | ----- | -------- | ----- | ---- |
+| **scout** | `anthropic/claude-haiku-5-5` | low | `read`, `grep`, `find`, `ls` | Fast read-only codebase recon |
+| **researcher** | `anthropic/claude-haiku-5-5` | low | `web_search`, `fetch_content`, `safe_bash` | Web research, synthesized into a sourced brief |
+| **worker** | `anthropic/claude-sonnet-5-5` | medium | `read`, `write`, `edit`, `bash`, `web_search`, `fetch_content` + spawning | General implementer; may spawn `scout` and `researcher` |
 
-All three are autonomous (`auto-exit: true`) and carry their identity in the system prompt (`system-prompt: append`).
+All three are autonomous (`auto-exit: true`) and carry their identity in the system prompt (`system-prompt: append`). The web tools come from [pi-web-access](https://www.npmjs.com/package/pi-web-access) (`pi install npm:pi-web-access`).
 
 ## Custom agents
 
-Place a `.md` file in `.pi/agents/` (project) or `~/.pi/agent/agents/` (global). Discovery priority: **project > global > package-bundled** — a project-local file overrides a bundled agent with the same name.
+Place a `.md` file in `.pi/agents/` (project) or `~/.pi/agent/agents/` (global). Discovery priority is **project > global > package-bundled**.
 
 ```markdown
 ---
 name: my-agent
 description: Does something specific
-model: openrouter/z-ai/glm-5.3
+model: anthropic/claude-sonnet-5-5
 thinking: medium
 tools: read, edit, write, safe_bash, web_search
 session-mode: lineage-only
@@ -108,86 +113,90 @@ You are a specialized agent that does X...
 | `description` | string | Shown in `subagents_list` |
 | `model` | string | Default model |
 | `thinking` | string | `minimal`, `low`, `medium`, or `high` |
-| `tools` | string | Strict tool allowlist. Built-ins: `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`. Extension-backed: `web_search`, `web_fetch`, `safe_bash`, `video_extract`, `youtube_search`, `google_image_search`. Only the extensions backing the listed tools are loaded into the child |
-| `subagent_agents` | string | Comma-separated agent names this agent may spawn. **Presence of this field grants the spawning toolset** (`subagent`, `subagent_message`, `subagents_list`) and restricts spawn targets to the list. Omit it and the agent cannot spawn at all |
+| `tools` | string | Strict tool allowlist. Built-ins: `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`. Extension-backed: `web_search`, `fetch_content`, `get_search_content`, `source_check` (pi-web-access), `safe_bash`, legacy `web_fetch`/`video_extract`/`youtube_search`/`google_image_search` (from `~/.pi/agent/extensions/<name>/index.ts`), and anything in `toolExtensions`. A listed tool with no backing extension **fails the spawn** with a clear message instead of starting an agent without it |
+| `subagent_agents` | string | Comma-separated agent names this agent may spawn. **This field grants the spawning toolset** and restricts spawn targets to the list |
 | `skills` | string | Comma-separated skill names to auto-load |
-| `session-mode` | string | `standalone` (default), `lineage-only`, or `fork` — see below |
-| `system-prompt` | string | `append` or `replace`: pass the body as the child's `--append-system-prompt` / `--system-prompt`. Omit and the body is prepended to the task prompt instead |
-| `auto-exit` | boolean | Auto-shutdown when the agent finishes (see below) |
-| `interactive` | boolean | Whether stall/recovery transitions wake the parent (see below) |
+| `session-mode` | string | `standalone` (default), `lineage-only`, or `fork` |
+| `system-prompt` | string | `append` or `replace`: pass the body as `--append-system-prompt` / `--system-prompt`. If omitted, the body is prepended to the task instead |
+| `auto-exit` | boolean | Shut down once the agent has finished (see below) |
+| `interactive` | boolean | Whether stall/recovery transitions wake the parent |
 | `cwd` | string | Default working directory |
 | `disable-model-invocation` | boolean | Hide from `subagents_list`; still spawnable by explicit name |
 | `cli` | string | `claude` runs the agent via the Claude Code CLI instead of pi |
 
-### session-mode
-
-- `standalone` — fresh session, no lineage link to the caller (default)
-- `lineage-only` — fresh session with `parentSession` linkage for discovery/fork UX, but no copied turns
-- `fork` — child session seeded with the caller's conversation context
-
 ### auto-exit
 
-With `auto-exit: true`, the session shuts down when the agent's turn ends — the agent just writes its final message and stops (there is no "done" tool). The last assistant message becomes the summary returned to the parent. Recommended for all autonomous agents.
-
-Notes:
-
-- **Manual input does not strand an auto-exit sub-agent.** If a human types into the pane, the session still closes once that turn completes normally — only an escape/abort leaves it open.
-- **Auto-exit is suppressed while work is in flight:** the session parks as `waiting` instead of exiting when an `ask_question` is still unanswered, or when the agent's own child sub-agents are still running (a worker can stop after dispatching children and stays open until the last result returns).
-
-### interactive
-
-Controls whether `stalled`/`recovered` status transitions send a steer message to the parent session. Defaults to the inverse of `auto-exit`: autonomous agents get stall pings; user-driven agents stay quiet (the user is already working in that pane — the widget still updates). Set explicitly to override.
+With `auto-exit: true`, the session shuts down when pi has **settled** (`agent_settled`, after any retries or compaction), and the last assistant message becomes the summary. An Escape/abort leaves the session open. A run that ends in a provider error is reported to the parent as a failure. The session stays open while an `ask_question` is unanswered or while its own child sub-agents are still running.
 
 ## Tool access control
 
-Access is **whitelist-only**. Every sub-agent process is launched with `--no-extensions` (extension discovery disabled) and `--tools <allowlist>`; only the extensions backing the listed tools are loaded back in explicitly. There is no default toolset and no deny-list — an agent gets exactly what its frontmatter lists. The restriction survives resume via the loadout snapshot.
+Access is **whitelist-only**. Every restricted sub-agent is launched with `--no-extensions` (no extension discovery, no built-in extensions) and `--tools <allowlist>`. Only the extensions backing the listed tools, plus `childExtensions`, are loaded back in with explicit `-e`. Spawn targets are pinned at every depth through `PI_SUBAGENT_ALLOWED`. Extensions can register more tools for sub-agents at runtime with `registerToolExtension(name, path)` on the `__pi_interactive_subagents` process global.
 
-Spawns must name a known agent at **every** depth. A top-level session may spawn anything discoverable; a sub-agent may only spawn the agents in its `subagent_agents` list (enforced via `PI_SUBAGENT_ALLOWED`). There is no agentless spawn route, so a child can never escalate to a full-toolset profile by omitting its agent.
-
-Extensions can register additional tools for sub-agents at runtime via `registerToolExtension(name, path)` on the `__pi_interactive_subagents` process global.
+Children are launched with `OSC7577_TOKEN` **unset**. Rex sets that token in every terminal so programs can register how to resume after a Rex restart. Without it, Rex cannot bring a sub-agent back on its own, outside this extension's control and possibly without its tool restrictions. Resuming goes only through `subagent_message`. No environment variables or secrets go into Rex block options; the sub-agent's env lives in its launch script, under the session's artifacts folder.
 
 ## Role folders
 
-`cwd` starts a sub-agent in a directory with its own config, so role-specific setups (CLAUDE.md, skills, extensions) apply:
-
-```
-project/
-└── agents/
-    ├── game-designer/   ← CLAUDE.md, .pi/…
-    └── sre/             ← CLAUDE.md, .pi/…
-```
+`cwd` starts a sub-agent in a directory with its own config, so role-specific setups (AGENTS.md/CLAUDE.md, skills, extensions) apply:
 
 ```typescript
 subagent({ agent: "worker", cwd: "agents/sre", task: "Review the deployment pipeline" });
 ```
 
-Set a per-agent default with `cwd:` in frontmatter.
+## Configuration
 
-## Status widget & configuration
-
-The widget tracks each sub-agent from a runtime activity snapshot written by the child: `starting`, `active` (turn/provider/tool work), `waiting` (open for input or another stage), `stalled` (no valid snapshot for too long), or `running` (fallback). Sub-agent sessions also show their own tools widget — toggle it with `Ctrl+Alt+O`. Completion messages expand with `Ctrl+O`.
-
-Status display is configured via `config.json` in the extension directory (copy `config.json.example`; it's gitignored):
+Copy `config.json.example` to `config.json` in the package root (it is gitignored):
 
 ```json
 {
-  "status": { "enabled": true }
+  "status": { "enabled": true },
+  "layout": {
+    "direction": "columns",
+    "bounds": [0.04, 0.06, 0.92, 0.82],
+    "enlargedBounds": [0.01, 0.01, 0.98, 0.98]
+  },
+  "launch": { "interactiveShell": true },
+  "childExtensions": [],
+  "toolExtensions": {}
 }
 ```
 
+| Key | Meaning |
+| --- | --- |
+| `status.enabled` | Live status classification in the widget and stall/recovery notices |
+| `layout.direction` | `columns` (default) or `rows` inside the floating layer |
+| `layout.bounds` | Default position and size of the floating layer, `[x, y, w, h]` as fractions of the window |
+| `layout.enlargedBounds` | Rect used by `/subagents-view enlarge` |
+| `launch.interactiveShell` | Run the launch script through your shell's interactive config (`~/.zshrc`), like a command you type. The script also carries pi's `PATH` |
+| `childExtensions` | Extra extensions (paths or `npm:` sources) loaded into every restricted child, for example a provider-login extension your models depend on. Children start with `--no-extensions`, so without this they can't log in |
+| `toolExtensions` | Map extra tool names to the extension that provides them |
+
 ## Requirements
 
-- [pi](https://github.com/badlogic/pi-mono)
-- [tmux](https://github.com/tmux/tmux)
+- [pi](https://pi.dev) 1.11 or newer
+- [Rex](https://www.superlogical.com/rex) 1.0 or newer. pi must run **inside a Rex terminal** (`REX_BLOCK` is set), with the `rex` CLI reachable. Outside Rex the extension still loads, and the tools return setup advice instead.
+- Optional: [pi-web-access](https://www.npmjs.com/package/pi-web-access) for the researcher's and worker's web tools.
 
 ```bash
-tmux new -A -s pi 'pi'
+pi install ~/pi-rex-subagents     # or: pi -e ~/pi-rex-subagents   to try it once
 ```
+
+If another package also registers a `subagent` tool (for example `npm:pi-subagents`), they conflict and the first one loaded wins. Check with `pi list`.
+
+## Development
+
+```bash
+npm install
+npm test                  # unit tests (Rex mocked)
+npm run typecheck
+npm run test:integration  # real Rex, scratch sessions; the lifecycle tests make cheap LLM calls
+```
+
+[docs/rex-notes.md](docs/rex-notes.md) records the Rex API calls this relies on, with request and response shapes.
 
 ## Acknowledgements
 
-Forked from [HazAT/pi-interactive-subagents](https://github.com/HazAT/pi-interactive-subagents), which originated the subagent architecture, the multi-multiplexer surface layer, and the status widget; its supervision features were inspired by [RepoPrompt](https://repoprompt.com/).
+Forked from [amosblomqvist/pi-interactive-subagents](https://github.com/amosblomqvist/pi-interactive-subagents) by Amos Blomqvist, a tmux-only fork of [HazAT/pi-interactive-subagents](https://github.com/HazAT/pi-interactive-subagents). HazAT's project originated the subagent architecture, the multiplexer surface layer, and the status widget; its supervision features were inspired by [RepoPrompt](https://repoprompt.com/). This port keeps that work and replaces the tmux surface layer with Rex.
 
 ## License
 
-MIT
+MIT. See [LICENSE](LICENSE).
