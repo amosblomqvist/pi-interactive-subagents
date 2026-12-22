@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, rmSync, existsSync
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { visibleWidth } from "@mariozechner/pi-tui";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import * as subagentsModule from "../pi-extension/subagents/index.ts";
 
 import {
@@ -30,7 +30,7 @@ import {
   summarizeSessionStats,
 } from "../pi-extension/subagents/session.ts";
 
-import { shellEscape } from "../pi-extension/subagents/tmux.ts";
+import { shellEscape } from "../pi-extension/subagents/index.ts";
 import {
   advanceStatusState,
   capStatusLines,
@@ -56,7 +56,6 @@ import {
   runningChildrenCount,
 } from "../pi-extension/subagents/subagent-done.ts";
 import subagentDoneExtension from "../pi-extension/subagents/subagent-done.ts";
-import { __pollForExitTest__ } from "../pi-extension/subagents/tmux.ts";
 
 // --- Helpers ---
 
@@ -1206,13 +1205,79 @@ describe("subagent discovery", () => {
     }
   });
 
-  it("getToolExtensionPath maps custom tools and skips built-ins", () => {
-    assert.equal(testApi.getToolExtensionPath("read"), undefined);
-    assert.equal(testApi.getToolExtensionPath("bash"), undefined);
-    assert.ok(testApi.getToolExtensionPath("web_search")?.endsWith("web-search/index.ts"));
-    assert.ok(testApi.getToolExtensionPath("safe_bash")?.endsWith("tools/safe-bash.ts"));
-    // Spawning tools are registered by this extension itself.
-    assert.ok(testApi.getToolExtensionPath("subagent")?.endsWith("index.ts"));
+  it("getToolExtensionPath maps custom tools and skips built-ins (machine-independent)", async () => {
+    await withIsolatedAgentEnv(async ({ globalDir }) => {
+      assert.equal(testApi.getToolExtensionPath("read"), undefined);
+      assert.equal(testApi.getToolExtensionPath("bash"), undefined);
+      assert.ok(testApi.getToolExtensionPath("safe_bash")?.endsWith("tools/safe-bash.ts"));
+      // Spawning tools are registered by this extension itself.
+      assert.ok(testApi.getToolExtensionPath("subagent")?.endsWith("index.ts"));
+      // ask_question comes from subagent-done.ts, which every child loads.
+      assert.ok(testApi.getToolExtensionPath("ask_question")?.endsWith("subagent-done.ts"));
+
+      // Nothing installed in the isolated agent dir → no backing extension.
+      assert.equal(testApi.getToolExtensionPath("web_fetch"), undefined);
+
+      // A legacy one-file extension wins for web_search when present.
+      const legacy = join(globalDir, "extensions", "web-search", "index.ts");
+      mkdirSync(join(globalDir, "extensions", "web-search"), { recursive: true });
+      writeFileSync(legacy, "export default () => {}\n");
+      assert.equal(testApi.getToolExtensionPath("web_search"), legacy);
+
+      // pi-web-access provides web_search and fetch_content.
+      rmSync(join(globalDir, "extensions"), { recursive: true, force: true });
+      const webAccess = join(globalDir, "npm", "node_modules", "pi-web-access");
+      mkdirSync(webAccess, { recursive: true });
+      writeFileSync(join(webAccess, "package.json"), "{}");
+      assert.equal(testApi.getToolExtensionPath("web_search"), webAccess);
+      assert.equal(testApi.getToolExtensionPath("fetch_content"), webAccess);
+      // web_fetch is not a pi-web-access tool.
+      assert.equal(testApi.getToolExtensionPath("web_fetch"), undefined);
+    });
+  });
+
+  it("resolveToolExtensions reports tools with no backing extension", async () => {
+    await withIsolatedAgentEnv(async () => {
+      const { paths, missing } = testApi.resolveToolExtensions("read,bash,safe_bash,web_fetch,ask_question");
+      assert.deepEqual(missing, ["web_fetch"]);
+      assert.equal(paths.length, 1);
+      assert.ok(paths[0].endsWith("tools/safe-bash.ts"));
+    });
+  });
+
+  it("applySandboxToParts refuses a spawn whose tool has no backing extension", async () => {
+    await withIsolatedAgentEnv(async ({ globalDir }) => {
+      assert.throws(
+        () =>
+          testApi.applySandboxToParts(
+            [],
+            {
+              agent: "researcher", toolAllowlist: "web_search,ask_question", model: null, thinking: null,
+              systemPromptMode: null, identity: null, spawnable: null, autoExit: true, cwd: null, agentDir: null,
+            },
+            { artifactDir: globalDir, name: "researcher" },
+          ),
+        /no extension provides the tool\(s\) web_search[\s\S]*pi-web-access/,
+      );
+    });
+  });
+
+  it("applySandboxToParts loads childExtensions into restricted children", () => {
+    withTempDir((d) => {
+      const parts: string[] = [];
+      testApi.applySandboxToParts(
+        parts,
+        {
+          agent: "scout", toolAllowlist: "read,ask_question", model: null, thinking: null,
+          systemPromptMode: null, identity: null, spawnable: null, autoExit: true, cwd: null, agentDir: null,
+          childExtensions: ["/opt/auth-ext/index.ts"],
+        },
+        { artifactDir: d, name: "scout" },
+      );
+      const idx = parts.indexOf("/opt/auth-ext/index.ts");
+      assert.ok(idx > 0 && parts[idx - 1] === "-e", "expected -e /opt/auth-ext/index.ts");
+      assert.ok(parts.includes("--no-extensions"));
+    });
   });
 
   it("ignores invalid session-mode values", async () => {
@@ -1694,15 +1759,16 @@ describe("subagent-done.ts", () => {
         // Reply arrives MID-RUN as a steer: input fires, no new agent_start.
         emit("input");
         let shutdown = false;
-        emit("agent_end", { messages: [] }, { shutdown() { shutdown = true; } });
-        assert.equal(shutdown, true, "reply consumed mid-run → agent_end should exit, not park");
+        emit("agent_end", { messages: [] });
+        emit("agent_settled", { aborted: false }, { shutdown() { shutdown = true; } });
+        assert.equal(shutdown, true, "reply consumed mid-run → agent_settled should exit, not park");
       } finally {
         restore();
         rmSync(dir, { recursive: true, force: true });
       }
     });
 
-    it("parks as waiting at agent_end while the reply is still pending (no input yet)", async () => {
+    it("parks as waiting at agent_settled while the reply is still pending (no input yet)", async () => {
       const dir = createTestDir();
       const { emit, ask, restore } = setupCapturingExtension(join(dir, "s.jsonl"));
       try {
@@ -1710,7 +1776,8 @@ describe("subagent-done.ts", () => {
         await ask();
         // No input yet — the orchestrator has not replied.
         let shutdown = false;
-        emit("agent_end", { messages: [] }, { shutdown() { shutdown = true; } });
+        emit("agent_end", { messages: [] });
+        emit("agent_settled", { aborted: false }, { shutdown() { shutdown = true; } });
         assert.equal(shutdown, false, "pending question with no reply must park, not exit");
       } finally {
         restore();
@@ -1725,14 +1792,16 @@ describe("subagent-done.ts", () => {
         emit("agent_start");
         await ask();
         let shutdown1 = false;
-        emit("agent_end", { messages: [] }, { shutdown() { shutdown1 = true; } });
+        emit("agent_end", { messages: [] });
+        emit("agent_settled", { aborted: false }, { shutdown() { shutdown1 = true; } });
         assert.equal(shutdown1, false, "parks while waiting");
         // Reply arrives as a fresh turn after the subagent had parked.
         emit("input");
         emit("agent_start");
         let shutdown2 = false;
-        emit("agent_end", { messages: [] }, { shutdown() { shutdown2 = true; } });
-        assert.equal(shutdown2, true, "after the reply turn, agent_end should exit");
+        emit("agent_end", { messages: [] });
+        emit("agent_settled", { aborted: false }, { shutdown() { shutdown2 = true; } });
+        assert.equal(shutdown2, true, "after the reply turn, agent_settled should exit");
       } finally {
         restore();
         rmSync(dir, { recursive: true, force: true });
@@ -1741,8 +1810,8 @@ describe("subagent-done.ts", () => {
   });
 });
 
-describe("tmux.ts interpretExitSidecar", () => {
-  const { interpretExitSidecar } = __pollForExitTest__;
+describe("interpretExitSidecar", () => {
+  const { interpretExitSidecar } = (subagentsModule as any).__test__;
 
   it("no longer decodes ping payloads (ask_question keeps the session open instead)", () => {
     // ask_question writes a `.ask` signal, not a `.exit` ping sidecar, so an
@@ -2108,7 +2177,7 @@ describe("subagent interruption", () => {
       id: "a1",
       name: "Worker",
       task: "",
-      surface: "pane-1",
+      blockId: "block:pane-1",
       startTime: 0,
       sessionFile: "worker.jsonl",
       interactive: false,
@@ -2132,9 +2201,9 @@ describe("subagent interruption", () => {
     runningMap.clear();
 
     try {
-      runningMap.set("a1", makeRunning({ id: "a1", name: "Worker", surface: "a1", sessionFile: "a1.jsonl" }));
-      runningMap.set("b2", makeRunning({ id: "b2", name: "Worker", surface: "b2", sessionFile: "b2.jsonl" }));
-      runningMap.set("c3", makeRunning({ id: "c3", name: "Scout", surface: "c3", sessionFile: "c3.jsonl" }));
+      runningMap.set("a1", makeRunning({ id: "a1", name: "Worker", blockId: "block:a1", sessionFile: "a1.jsonl" }));
+      runningMap.set("b2", makeRunning({ id: "b2", name: "Worker", blockId: "block:b2", sessionFile: "b2.jsonl" }));
+      runningMap.set("c3", makeRunning({ id: "c3", name: "Scout", blockId: "block:c3", sessionFile: "c3.jsonl" }));
 
       const byName = testApi.resolveRunningByName("Scout");
       assert.equal(byName.running.id, "c3");
@@ -2158,10 +2227,10 @@ describe("subagent interruption", () => {
       // No collision: base name is returned untouched.
       assert.equal(testApi.uniqueRunningName("worker"), "worker");
 
-      runningMap.set("a1", makeRunning({ id: "a1", name: "worker", surface: "a1" }));
+      runningMap.set("a1", makeRunning({ id: "a1", name: "worker", blockId: "block:a1" }));
       assert.equal(testApi.uniqueRunningName("worker"), "worker-2");
 
-      runningMap.set("b2", makeRunning({ id: "b2", name: "worker-2", surface: "b2" }));
+      runningMap.set("b2", makeRunning({ id: "b2", name: "worker-2", blockId: "block:b2" }));
       assert.equal(testApi.uniqueRunningName("worker"), "worker-3");
 
       // A distinct base is unaffected by the worker collisions.
@@ -2214,37 +2283,38 @@ describe("subagent interruption", () => {
     }
   });
 
-  it("steers a running subagent by typing into its pane (newlines flattened)", () => {
+  it("steers a running subagent by pasting into its pane (newlines kept)", async () => {
     const testApi = (subagentsModule as any).__test__;
-    let sentSurface = "";
+    let sentBlock = "";
     let sentText = "";
     const running = makeRunning();
 
-    const result = testApi.steerSubagent(running, "do this\nthen that", (surface: string, text: string) => {
-      sentSurface = surface;
+    const result = await testApi.steerSubagent(running, "do this\nthen that", async (blockId: string, text: string) => {
+      sentBlock = blockId;
       sentText = text;
     });
 
     assert.deepEqual(result, { ok: true });
-    assert.equal(sentSurface, "pane-1");
-    assert.equal(sentText, "do this then that");
+    assert.equal(sentBlock, "block:pane-1");
+    assert.equal(sentText, "do this\nthen that");
   });
 
-  it("returns an explicit error when steering delivery fails", () => {
+  it("returns an explicit error when steering delivery fails", async () => {
     const testApi = (subagentsModule as any).__test__;
     const running = makeRunning();
 
-    const result = testApi.steerSubagent(running, "hi", () => {
-      throw new Error("mux write failed");
+    const result = await testApi.steerSubagent(running, "hi", async () => {
+      throw new Error("rex paste failed");
     });
 
     assert.match(result.error, /Failed to deliver message/);
+    assert.match(result.error, /via Rex/);
   });
 
-  it("delivers a steer message and forces local status waiting", () => {
+  it("delivers a steer message and forces local status waiting", async () => {
     const testApi = (subagentsModule as any).__test__;
     const runningMap = testApi.runningSubagents as Map<string, any>;
-    let sentSurface = "";
+    let sentBlock = "";
     let sentText = "";
     runningMap.clear();
 
@@ -2263,42 +2333,45 @@ describe("subagent interruption", () => {
       5_000,
     );
 
+    const originalNow = Date.now;
     try {
       runningMap.set("a1", makeRunning({ statusState: activeState }));
-
-      const result = withMockedNow(20_000, () =>
-        testApi.handleSubagentSteer({ name: "Worker", message: "keep going" }, (surface: string, text: string) => {
-          sentSurface = surface;
+      Date.now = () => 20_000;
+      const result = await testApi.handleSubagentSteer(
+        { name: "Worker", message: "keep going\nand also this" },
+        async (blockId: string, text: string) => {
+          sentBlock = blockId;
           sentText = text;
-        }),
+        },
       );
 
-      assert.equal(sentSurface, "pane-1");
-      assert.equal(sentText, "keep going");
+      assert.equal(sentBlock, "block:pane-1");
+      assert.equal(sentText, "keep going\nand also this");
       assert.equal(result.content[0].text.includes('Message delivered to running subagent "Worker"'), true);
       assert.deepEqual(result.details, { id: "a1", name: "Worker", status: "steered" });
       const snapshot = classifyStatus(runningMap.get("a1").statusState, 20_000);
       assert.equal(snapshot.kind, "waiting");
       assert.equal(runningMap.has("a1"), true);
     } finally {
+      Date.now = originalNow;
       runningMap.clear();
     }
   });
 
-  it("requires a message when steering", () => {
+  it("requires a message when steering", async () => {
     const testApi = (subagentsModule as any).__test__;
     const runningMap = testApi.runningSubagents as Map<string, any>;
     runningMap.clear();
     try {
       runningMap.set("a1", makeRunning());
-      const result = testApi.handleSubagentSteer({ name: "Worker", message: "  " }, () => {});
+      const result = await testApi.handleSubagentSteer({ name: "Worker", message: "  " }, async () => {});
       assert.match(result.content[0].text, /`message` is required/);
     } finally {
       runningMap.clear();
     }
   });
 
-  it("leaves status unchanged when steering delivery fails in the tool path", () => {
+  it("leaves status unchanged when steering delivery fails in the tool path", async () => {
     const testApi = (subagentsModule as any).__test__;
     const runningMap = testApi.runningSubagents as Map<string, any>;
     runningMap.clear();
@@ -2318,18 +2391,18 @@ describe("subagent interruption", () => {
       5_000,
     );
 
+    const originalNow = Date.now;
     try {
       runningMap.set("a1", makeRunning({ statusState: activeState }));
-
-      const result = withMockedNow(20_000, () =>
-        testApi.handleSubagentSteer({ name: "Worker", message: "go" }, () => {
-          throw new Error("mux write failed");
-        }),
-      );
+      Date.now = () => 20_000;
+      const result = await testApi.handleSubagentSteer({ name: "Worker", message: "go" }, async () => {
+        throw new Error("rex paste failed");
+      });
 
       assert.match(result.content[0].text, /Failed to deliver message/);
       assert.equal(classifyStatus(runningMap.get("a1").statusState, 20_000).kind, "active");
     } finally {
+      Date.now = originalNow;
       runningMap.clear();
     }
   });
@@ -2459,37 +2532,6 @@ describe("subagent status renderer", () => {
   });
 });
 
-describe("subagent startup delay", () => {
-  it("defaults to 500ms when no env var is set", () => {
-    const testApi = (subagentsModule as any).__test__;
-    assert.ok(testApi, "expected subagents test helpers to be exported");
-    assert.equal(typeof testApi.getShellReadyDelayMs, "function");
-
-    const original = process.env.PI_SUBAGENT_SHELL_READY_DELAY_MS;
-    delete process.env.PI_SUBAGENT_SHELL_READY_DELAY_MS;
-    try {
-      assert.equal(testApi.getShellReadyDelayMs(), 500);
-    } finally {
-      if (original == null) delete process.env.PI_SUBAGENT_SHELL_READY_DELAY_MS;
-      else process.env.PI_SUBAGENT_SHELL_READY_DELAY_MS = original;
-    }
-  });
-
-  it("uses PI_SUBAGENT_SHELL_READY_DELAY_MS when it is set", () => {
-    const testApi = (subagentsModule as any).__test__;
-    assert.ok(testApi, "expected subagents test helpers to be exported");
-    assert.equal(typeof testApi.getShellReadyDelayMs, "function");
-
-    const original = process.env.PI_SUBAGENT_SHELL_READY_DELAY_MS;
-    process.env.PI_SUBAGENT_SHELL_READY_DELAY_MS = "2500";
-    try {
-      assert.equal(testApi.getShellReadyDelayMs(), 2500);
-    } finally {
-      if (original == null) delete process.env.PI_SUBAGENT_SHELL_READY_DELAY_MS;
-      else process.env.PI_SUBAGENT_SHELL_READY_DELAY_MS = original;
-    }
-  });
-});
 describe("subagents widget rendering", () => {
   it("keeps every rendered line within a very narrow width", () => {
     const testApi = (subagentsModule as any).__test__;
@@ -2504,7 +2546,7 @@ describe("subagents widget rendering", () => {
           id: "a1",
           name: "A",
           task: "",
-          surface: "s1",
+          blockId: "block:s1",
           startTime: 1_000_000 - 13_000,
           sessionFile: "sess1",
           statusState: createStatusState({ source: "pi", startTimeMs: 1_000_000 - 13_000 }),
@@ -2513,7 +2555,7 @@ describe("subagents widget rendering", () => {
           id: "a2",
           name: "B",
           task: "",
-          surface: "s2",
+          blockId: "block:s2",
           startTime: 1_000_000 - 21_000,
           sessionFile: "sess2",
           statusState: createStatusState({ source: "pi", startTimeMs: 1_000_000 - 21_000 }),
@@ -2522,7 +2564,7 @@ describe("subagents widget rendering", () => {
           id: "a3",
           name: "C",
           task: "",
-          surface: "s3",
+          blockId: "block:s3",
           startTime: 1_000_000 - 27_000,
           sessionFile: "sess3",
           statusState: createStatusState({ source: "pi", startTimeMs: 1_000_000 - 27_000 }),
@@ -2560,7 +2602,7 @@ describe("subagents widget rendering", () => {
           id: "a1",
           name: "A",
           task: "",
-          surface: "s1",
+          blockId: "block:s1",
           startTime,
           sessionFile: "sess1",
           statusState: createStatusState({ source: "pi", startTimeMs: startTime }),
@@ -2652,7 +2694,7 @@ describe("subagent display helpers", () => {
   });
 });
 
-describe("tmux.ts", () => {
+describe("launch scripts", () => {
   describe("shellEscape", () => {
     it("wraps in single quotes", () => {
       assert.equal(shellEscape("hello"), "'hello'");

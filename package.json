@@ -1,25 +1,28 @@
 {
-  "name": "pi-interactive-subagents",
-  "version": "3.7.2",
-  "description": "Interactive subagents for pi - spawn, orchestrate, and manage sub-agent sessions in tmux",
+  "name": "pi-rex-subagents",
+  "version": "0.1.0",
+  "description": "Interactive subagents for pi - spawn, orchestrate, and manage sub-agent sessions in Rex floating panes",
   "keywords": [
-    "pi-package"
+    "pi-package",
+    "rex",
+    "subagents"
   ],
   "license": "MIT",
-  "author": "Amos Blomqvist",
+  "author": "Félix Mainville (Rex port); Amos Blomqvist and HazAT (upstream)",
   "repository": {
     "type": "git",
-    "url": "https://github.com/amosblomqvist/pi-interactive-subagents"
+    "url": "https://github.com/mqinville/pi-rex-subagents"
   },
   "type": "module",
   "scripts": {
-    "test": "node --test test/test.ts",
-    "test:integration": "node --test --test-concurrency=1 test/integration/*.test.ts"
+    "test": "node --test test/test.ts test/rex.test.ts",
+    "test:integration": "node --test --test-concurrency=1 test/integration/*.test.ts",
+    "typecheck": "tsc -p tsconfig.json"
   },
   "peerDependencies": {
-    "@mariozechner/pi-coding-agent": "*",
-    "@mariozechner/pi-tui": "*",
-    "@sinclair/typebox": "*"
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
   },
   "pi": {
     "extensions": [
@@ -27,8 +30,22 @@
     ]
   },
   "devDependencies": {
-    "@mariozechner/pi-coding-agent": "^0.65.0",
-    "@mariozechner/pi-tui": "^0.65.0",
-    "@sinclair/typebox": "^0.34.49"
-  }
+    "@earendil-works/pi-coding-agent": "^1.11.0",
+    "@earendil-works/pi-tui": "^1.11.0",
+    "@types/node": "^22.20.8",
+    "typebox": "^1.4.12",
+    "typescript": "^5.9.3"
+  },
+  "contributors": [
+    "Amos Blomqvist (https://github.com/amosblomqvist/pi-interactive-subagents)",
+    "HazAT (https://github.com/HazAT/pi-interactive-subagents)"
+  ],
+  "files": [
+    "pi-extension",
+    "agents",
+    "config.json.example",
+    "README.md",
+    "LICENSE",
+    "docs"
+  ]
 }

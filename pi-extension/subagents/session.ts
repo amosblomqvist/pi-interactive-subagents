@@ -114,6 +114,12 @@ export interface SubagentLoadout {
   cwd: string | null;
   /** PI_CODING_AGENT_DIR the subagent resolved config/extensions from, or null. */
   agentDir: string | null;
+  /**
+   * Extra extensions loaded into the restricted child (config.json
+   * `childExtensions` at spawn time). Absent in older snapshots, in which case
+   * resume uses the current config.
+   */
+  childExtensions?: string[] | null;
 }
 
 /** Path of the loadout sidecar written next to a subagent session file. */

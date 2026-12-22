@@ -4,17 +4,21 @@
  * - Provides an `ask_question` tool for asking the parent orchestrator a question
  *
  * Subagents do NOT self-terminate via a tool. Auto-exit agents shut down
- * automatically when their agent loop ends (see the `agent_end` handler);
- * interactive agents end when the human exits the pane.
+ * automatically once pi has settled (see the `agent_settled` handler — not
+ * `agent_end`, which fires before pi retries or compacts); interactive agents
+ * end when the human exits the pane.
  *
  * `ask_question` keeps the session OPEN: it writes a `${sessionFile}.ask`
  * signal the parent's watcher picks up, parks the session in a "waiting" state
  * (auto-exit is suppressed for that turn via `awaitingAnswer`), and the parent
  * replies with subagent_message — which lands as the subagent's next turn.
+ * While the question is unanswered the child reports its own OSC 7501 record
+ * (`state=blocked`, `kind=question`) so Rex shows it as needing attention;
+ * pi's own root record is left alone.
  */
-import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
-import { Box, Text } from "@mariozechner/pi-tui";
-import { Type } from "@sinclair/typebox";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Box, Text } from "@earendil-works/pi-tui";
+import { Type } from "typebox";
 import { writeFileSync } from "node:fs";
 import { createSubagentActivityRecorder } from "./activity.ts";
 
@@ -31,7 +35,7 @@ export function shouldMarkUserTookOver(agentStarted: boolean): boolean {
  * symbol. A subagent that spawns children and then writes a "waiting for
  * results" message would otherwise auto-exit the instant that turn ends —
  * killing the session before its children report back. Reading this count lets
- * `agent_end` keep the session open until every child has finished and its
+ * `agent_settled` keep the session open until every child has finished and its
  * result has been delivered.
  *
  * Returns 0 when the spawning tools aren't loaded (scout/researcher, or a
@@ -110,6 +114,66 @@ export function parseDeniedTools(rawValue: string | undefined): string[] {
     .filter(Boolean);
 }
 
+// ── Program status (OSC 7501) for a pending question ──
+// Spec: https://www.superlogical.com/rex/docs/build/program-status
+
+/** Record id for the pending question; pi's own status uses the root record. */
+export const QUESTION_STATUS_ID = "pi-subagent.question";
+
+/** Replace control characters (U+0000–001F, U+007F–009F), which the protocol forbids. */
+export function stripControlChars(text: string): string {
+  return text.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ");
+}
+
+/** Cut text to at most `maxBytes` of UTF-8 without splitting a character. */
+export function truncateUtf8(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  let out = "";
+  let bytes = 0;
+  for (const ch of text) {
+    const n = Buffer.byteLength(ch, "utf8");
+    if (bytes + n > maxBytes - 3) break;
+    out += ch;
+    bytes += n;
+  }
+  return out + "…";
+}
+
+function b64(text: string): string {
+  return Buffer.from(text, "utf8").toString("base64");
+}
+
+/**
+ * `blocked`/`question` report whose message is the question's first line.
+ * Limits: msg ≤ 2048 bytes decoded (≤ 2732 encoded), title ≤ 192 decoded,
+ * whole sequence well under 4096 bytes.
+ */
+export function formatQuestionStatus(question: string, name: string): string {
+  const firstLine = question.split(/\r?\n/).find((l) => l.trim()) ?? "Question";
+  const msg = truncateUtf8(stripControlChars(firstLine).replace(/\s+/g, " ").trim() || "Question", 2048);
+  const title = truncateUtf8(stripControlChars(`Question from ${name || "subagent"}`).trim(), 192);
+  return `\x1b]7501;state=blocked:kind=question:id=${QUESTION_STATUS_ID}:title=${b64(title)}:msg=${b64(msg)}\x1b\\`;
+}
+
+export function formatQuestionClear(): string {
+  return `\x1b]7501;state=clear:id=${QUESTION_STATUS_ID}\x1b\\`;
+}
+
+let statusWriter: (seq: string) => void = (seq) => {
+  try {
+    if (process.stdout.isTTY) process.stdout.write(seq);
+  } catch {}
+};
+
+/** Test hook: capture OSC writes. */
+export function __setStatusWriter(fn: (seq: string) => void): () => void {
+  const prev = statusWriter;
+  statusWriter = fn;
+  return () => {
+    statusWriter = prev;
+  };
+}
+
 export default function (pi: ExtensionAPI) {
   let toolNames: string[] = [];
   let denied: string[] = [];
@@ -183,6 +247,16 @@ export default function (pi: ExtensionAPI) {
   // lands — on `input` (covers a reply steered into the current run) and on
   // `agent_start` (covers a reply that starts a fresh turn after parking).
   let awaitingAnswer = false;
+  // Whether our blocked/question record is currently shown in the terminal.
+  let questionStatusShown = false;
+  // Messages of the latest low-level run; agent_settled decides from them.
+  let lastRunMessages: any[] | undefined;
+
+  function clearQuestionStatus(): void {
+    if (!questionStatusShown) return;
+    questionStatusShown = false;
+    statusWriter(formatQuestionClear());
+  }
 
   // Show widget + status bar on session start
   pi.on("session_start", (_event, ctx) => {
@@ -201,10 +275,11 @@ export default function (pi: ExtensionAPI) {
     // here, not only on agent_start, because a reply steered in *mid-run* is
     // absorbed into the current run (pi's `steer` behavior injects it before
     // the next LLM call): no new agent_start fires, so without this the flag
-    // would stay set and agent_end would park the session as `waiting` even
+    // would stay set and agent_settled would park the session as `waiting` even
     // though the answer already arrived and was consumed. (The `input` event
     // fires for mid-run steers because prompt() emits it before queueing.)
     awaitingAnswer = false;
+    clearQuestionStatus();
     // Ignore the initial task message that starts an autonomous subagent.
     // Only inputs after the first agent run has started count as user takeover.
     if (!shouldMarkUserTookOver(agentStarted)) return;
@@ -220,11 +295,29 @@ export default function (pi: ExtensionAPI) {
     // A new turn is starting — any pending ask_question has now been answered
     // (or superseded), so let auto-exit resume normally when this turn ends.
     awaitingAnswer = false;
+    clearQuestionStatus();
     recorder.agentStart();
   });
 
-  pi.on("agent_end", (event, ctx) => {
-    const messages = (event as any).messages as any[] | undefined;
+  // agent_end fires per low-level run, before pi may retry, compact and retry,
+  // or continue with queued messages. Only remember the run here.
+  pi.on("agent_end", (event) => {
+    lastRunMessages = (event as any).messages as any[] | undefined;
+    recorder.agentEndWaiting();
+  });
+
+  // agent_settled is final: pi will not continue on its own. Decide here.
+  pi.on("agent_settled", (event, ctx) => {
+    const messages = lastRunMessages;
+    lastRunMessages = undefined;
+
+    // Escape/abort leaves the session open for inspection or another prompt.
+    if ((event as any).aborted) {
+      recorder.agentEndWaiting();
+      if (autoExit) userTookOver = false;
+      return;
+    }
+
     // Never shut down while this session still has work in flight:
     //  - awaitingAnswer: an ask_question is pending the orchestrator's reply.
     //  - runningChildrenCount(): this subagent spawned its own children and is
@@ -317,6 +410,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", (event) => {
+    clearQuestionStatus();
     recorder.sessionShutdown((event as any).reason);
   });
 
@@ -368,6 +462,9 @@ export default function (pi: ExtensionAPI) {
       // notifies the orchestrator, who replies via subagent_message.
       awaitingAnswer = true;
       recorder.askQuestion();
+      // Show the question as needing attention in Rex until it is answered.
+      questionStatusShown = true;
+      statusWriter(formatQuestionStatus(params.question, process.env.PI_SUBAGENT_NAME ?? ""));
       const askData = {
         name: process.env.PI_SUBAGENT_NAME ?? "subagent",
         agent: process.env.PI_SUBAGENT_AGENT ?? "",
