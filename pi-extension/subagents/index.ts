@@ -2880,7 +2880,7 @@ function registerAskUserQuestion(pi: ExtensionAPI): void {
         } else {
           lines.push(theme.fg("dim", `○ ${d.reason ?? d.kind}`));
         }
-        return lines.map((l) => truncateToWidth(l, width, "…"));
+        return ["", ...lines.map((l) => truncateToWidth(` ${l}`, width, "…"))];
       },
     };
   });
