@@ -682,6 +682,7 @@ function getGroupContext(sessionId: string): GroupContext {
     direction: extConfig.layout.direction,
     bounds: extConfig.layout.bounds,
     enlargedBounds: extConfig.layout.enlargedBounds,
+    startMinimized: extConfig.layout.startMinimized,
     parentBlockId: process.env.REX_BLOCK ?? "",
   };
   groupSessionId = sessionId;
@@ -2973,8 +2974,61 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     },
   });
 
+  function subagentPaneId(name: string): string | undefined {
+    return [...runningSubagents.values()].find((r) => r.name === name)?.blockId ?? failedSubagents.get(name)?.blockId;
+  }
+
+  async function focusSubagentByName(name: string, ctx: ExtensionContext): Promise<void> {
+    const gctx = commandGroupContext(ctx);
+    if (!gctx) return;
+    const blockId = subagentPaneId(name);
+    if (!blockId) {
+      const names = [...runningSubagents.values()].map((r) => r.name);
+      ctx.ui.notify(
+        `No subagent pane named "${name}".${names.length ? ` Running: ${names.join(", ")}.` : ""}`,
+        "warning",
+      );
+      return;
+    }
+    try {
+      await focusSubagentBlock(gctx, blockId);
+    } catch (err: any) {
+      ctx.ui.notify(`Could not focus "${name}": ${err?.message ?? String(err)}`, "error");
+    }
+  }
+
+  let pickerOpen = false;
+
+  /** List running and failed subagents; Enter focuses the selected pane. */
+  async function pickSubagent(ctx: ExtensionContext): Promise<void> {
+    if (!ctx.hasUI || pickerOpen) return;
+    const entries = [
+      ...[...runningSubagents.values()].map((r) => ({ name: r.name, agent: r.agent, state: "running" })),
+      ...[...failedSubagents.values()].map((f) => ({ name: f.name, agent: f.agent, state: "failed" })),
+    ];
+    if (entries.length === 0) {
+      ctx.ui.notify("No subagent panes are open.", "info");
+      return;
+    }
+    const labels = entries.map((e) => `${e.name}${e.agent ? ` (${e.agent})` : ""} · ${e.state}`);
+    pickerOpen = true;
+    let choice: string | undefined;
+    try {
+      choice = await ctx.ui.select("Go to subagent", labels);
+    } finally {
+      pickerOpen = false;
+    }
+    const entry = choice === undefined ? undefined : entries[labels.indexOf(choice)];
+    if (entry) await focusSubagentByName(entry.name, ctx);
+  }
+
+  pi.registerShortcut("ctrl+alt+s", {
+    description: "Pick a subagent and focus its pane",
+    handler: pickSubagent,
+  });
+
   pi.registerCommand("subagent-focus", {
-    description: "Focus a subagent's pane (restores the layer if minimized): /subagent-focus <name>",
+    description: "Focus a subagent's pane (restores the layer if minimized): /subagent-focus [name], no name opens a picker",
     getArgumentCompletions: (prefix: string) => {
       const names = [
         ...[...runningSubagents.values()].map((r) => r.name),
@@ -2987,25 +3041,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     },
     handler: async (args, ctx) => {
       const name = args.trim();
-      const gctx = commandGroupContext(ctx);
-      if (!gctx) return;
-      const blockId =
-        [...runningSubagents.values()].find((r) => r.name === name)?.blockId ?? failedSubagents.get(name)?.blockId;
-      if (!blockId) {
-        const names = [...runningSubagents.values()].map((r) => r.name);
-        ctx.ui.notify(
-          name
-            ? `No subagent pane named "${name}".${names.length ? ` Running: ${names.join(", ")}.` : ""}`
-            : "Usage: /subagent-focus <name>",
-          "warning",
-        );
-        return;
-      }
-      try {
-        await focusSubagentBlock(gctx, blockId);
-      } catch (err: any) {
-        ctx.ui.notify(`Could not focus "${name}": ${err?.message ?? String(err)}`, "error");
-      }
+      if (name) await focusSubagentByName(name, ctx);
+      else await pickSubagent(ctx);
     },
   });
 

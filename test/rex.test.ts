@@ -240,6 +240,61 @@ describe("rex.ts spawning (FakeRex)", () => {
     assert.equal(fake.floatingLayers()[0].state, null);
   });
 
+  it("startMinimized minimizes a new layer once, without moving focus", async () => {
+    const ctx = makeCtx(stateDir, { startMinimized: true });
+    const a = await spawnSubagentBlock(ctx, spec("a"), { name: "a" });
+    assert.equal(fake.floatingLayers()[0].state, "minimized");
+    assert.equal(fake.focused, "block:main");
+    await focusSubagentBlock(ctx, a.blockId);
+    await spawnSubagentBlock(ctx, spec("b"), { name: "b" });
+    assert.equal(fake.floatingLayers()[0].state, null, "a later spawn does not hide a restored layer");
+  });
+
+  it("the picker focuses the chosen subagent; cancel does nothing", async () => {
+    const saved = { b: process.env.REX_BLOCK, s: process.env.REX_SESSION, d: process.env.PI_REX_SUBAGENTS_STATE_DIR };
+    process.env.REX_BLOCK = "block:main";
+    process.env.REX_SESSION ??= "session:test";
+    process.env.PI_REX_SUBAGENTS_STATE_DIR = stateDir;
+    testApi.resetGroupContext();
+    try {
+      const a = await spawnSubagentBlock(makeCtx(stateDir, { startMinimized: true }), spec("a"), { name: "a" });
+      testApi.runningSubagents.set("a", { id: "a", name: "a", agent: "scout", blockId: a.blockId });
+      const shortcuts = new Map<string, any>();
+      const commands = new Map<string, any>();
+      (subagentsModule as any).default({
+        on() {}, registerTool() {}, registerMessageRenderer() {}, getAllTools() { return []; },
+        registerShortcut(k: string, o: any) { shortcuts.set(k, o); },
+        registerCommand(k: string, o: any) { commands.set(k, o); },
+      });
+      let answer: string | undefined;
+      let offered: string[] = [];
+      const notes: string[] = [];
+      const ctx = {
+        hasUI: true,
+        sessionManager: { getSessionId: () => "picker-session" },
+        ui: {
+          select: async (_t: string, o: string[]) => { offered = o; return answer; },
+          notify: (m: string) => notes.push(m),
+        },
+      };
+      await shortcuts.get("ctrl+alt+s").handler(ctx);
+      assert.deepEqual(offered, ["a (scout) · running"]);
+      assert.equal(fake.focused, "block:main");
+      answer = offered[0];
+      await commands.get("subagent-focus").handler("", ctx);
+      assert.deepEqual(notes, []);
+      assert.equal(fake.focused, a.blockId);
+      assert.equal(fake.floatingLayers()[0].state, null);
+    } finally {
+      testApi.runningSubagents.delete("a");
+      testApi.resetGroupContext();
+      for (const [k, v] of [["REX_BLOCK", saved.b], ["REX_SESSION", saved.s], ["PI_REX_SUBAGENTS_STATE_DIR", saved.d]] as const) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
   it("enlarge toggles between the enlarged and the previous bounds", async () => {
     const ctx = makeCtx(stateDir);
     await spawnSubagentBlock(ctx, spec("a"), { name: "a" });
@@ -430,6 +485,12 @@ describe("config.ts", () => {
     assert.equal(cfg.layout.direction, "columns");
     assert.deepEqual(cfg.layout.bounds, DEFAULT_CONFIG.layout.bounds);
     assert.deepEqual(cfg.childExtensions, []);
+    assert.equal(cfg.layout.startMinimized, false);
+  });
+
+  it("validates layout.startMinimized", () => {
+    assert.equal(parseExtensionConfig({ layout: { startMinimized: true } }).layout.startMinimized, true);
+    assert.throws(() => parseExtensionConfig({ layout: { startMinimized: "yes" } }), /startMinimized must be a boolean/);
   });
 
   it("accepts layout, childExtensions and toolExtensions", () => {

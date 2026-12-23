@@ -112,6 +112,17 @@ describe("rex-surface", { skip: !rexAvailable(), timeout: 120_000 }, () => {
     assert.equal(leaves(floatingLayers(env)[0].layout).length, 3);
   });
 
+  it("startMinimized opens a new layer minimized without moving focus", async () => {
+    const before = focused();
+    const other = { ...ctx, groupKey: `${ctx.groupKey}-min`, group: createGroupState(), startMinimized: true };
+    const known = new Set(floatingLayers(env).map((l: any) => l.layer_id));
+    const { blockId } = await spawnSubagentBlock(other, { label: "min", command: ["/bin/sh", "-c", "sleep 60"] }, { name: "min" });
+    const layer = floatingLayers(env).find((l: any) => !known.has(l.layer_id));
+    assert.equal(layer?.state, "minimized");
+    assert.equal(focused(), before);
+    await closeSubagentBlock(other, blockId);
+  });
+
   it("focus restores a minimized layer and focuses the pane", async () => {
     const target = leaves(floatingLayers(env)[0].layout)[1];
     await applyViewAction(ctx, "minimize");

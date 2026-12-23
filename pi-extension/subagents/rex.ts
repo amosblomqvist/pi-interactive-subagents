@@ -611,6 +611,8 @@ export interface GroupContext {
   direction: LayoutDirection;
   bounds: Bounds;
   enlargedBounds: Bounds;
+  /** Minimize a newly created group layer right away. */
+  startMinimized?: boolean;
   /** Parent's own block ID (REX_BLOCK). */
   parentBlockId: string;
 }
@@ -713,6 +715,10 @@ export async function spawnSubagentBlock(
       if (ctx.isMain) {
         ctx.group.layerId = layerId;
         ctx.group.restoreBounds = null;
+      }
+      if (ctx.startMinimized) {
+        // Best effort: the block is already running, so never fail the spawn over this.
+        await setLayerState(ctx.parentBlockId, created.layerId, "minimized").catch(() => {});
       }
     } else {
       blockId = (await createSplit({

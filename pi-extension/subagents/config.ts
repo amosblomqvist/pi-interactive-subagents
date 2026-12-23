@@ -7,7 +7,8 @@
  *   "layout": {
  *     "direction": "columns" | "rows",          // how subagents share the floating layer
  *     "bounds": [x, y, w, h],                   // default floating-layer rect (window fractions)
- *     "enlargedBounds": [x, y, w, h]            // rect used by /subagents-view enlarge
+ *     "enlargedBounds": [x, y, w, h],           // rect used by /subagents-view enlarge
+ *     "startMinimized": false                   // open new floating layers minimized
  *   },
  *   "launch": { "interactiveShell": true },     // run the launch script through your interactive shell config
  *   "childExtensions": ["/path/or/package"],    // extra -e for every restricted child (e.g. provider login)
@@ -29,6 +30,7 @@ export interface ExtensionConfig {
     direction: LayoutDirection;
     bounds: Bounds;
     enlargedBounds: Bounds;
+    startMinimized: boolean;
   };
   launch: {
     interactiveShell: boolean;
@@ -42,6 +44,7 @@ export const DEFAULT_CONFIG: ExtensionConfig = {
     direction: "columns",
     bounds: [0.04, 0.06, 0.92, 0.82],
     enlargedBounds: [0.01, 0.01, 0.98, 0.98],
+    startMinimized: false,
   },
   launch: { interactiveShell: true },
   childExtensions: [],
@@ -79,7 +82,7 @@ export function parseExtensionConfig(raw: unknown, source = "config.json", baseD
 
   if (raw.layout !== undefined) {
     if (!isObject(raw.layout)) fail(source, "layout must be an object");
-    const allowed = ["direction", "bounds", "enlargedBounds"];
+    const allowed = ["direction", "bounds", "enlargedBounds", "startMinimized"];
     const extra = Object.keys(raw.layout).filter((k) => !allowed.includes(k));
     if (extra.length) fail(source, `layout has unsupported key(s): ${extra.join(", ")}`);
     if (raw.layout.direction !== undefined) {
@@ -91,6 +94,10 @@ export function parseExtensionConfig(raw: unknown, source = "config.json", baseD
     if (raw.layout.bounds !== undefined) cfg.layout.bounds = parseBounds(raw.layout.bounds, source, "layout.bounds");
     if (raw.layout.enlargedBounds !== undefined) {
       cfg.layout.enlargedBounds = parseBounds(raw.layout.enlargedBounds, source, "layout.enlargedBounds");
+    }
+    if (raw.layout.startMinimized !== undefined) {
+      if (typeof raw.layout.startMinimized !== "boolean") fail(source, "layout.startMinimized must be a boolean");
+      cfg.layout.startMinimized = raw.layout.startMinimized;
     }
   }
 

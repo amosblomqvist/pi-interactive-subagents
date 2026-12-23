@@ -5,7 +5,8 @@
   "layout": {
     "direction": "columns",
     "bounds": [0.04, 0.06, 0.92, 0.82],
-    "enlargedBounds": [0.01, 0.01, 0.98, 0.98]
+    "enlargedBounds": [0.01, 0.01, 0.98, 0.98],
+    "startMinimized": false
   },
   "launch": {
     "interactiveShell": true
