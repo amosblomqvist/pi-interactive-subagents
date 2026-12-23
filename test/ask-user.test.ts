@@ -317,6 +317,79 @@ describe("AskPicker keys", () => {
 
 // ── typing guard ──
 
+describe("AskPicker dictation / injected text (pi-dictate)", () => {
+  const MULTI: AskQuestion = { ...STORAGE, header: "Multi", multiSelect: true };
+
+  it("does not expose .editor in options mode, exposes a working one in other mode", () => {
+    const { picker, type } = makePicker([STORAGE]);
+    assert.equal((picker as any).editor, undefined);
+    type("4");
+    const ed = (picker as any).editor;
+    assert.ok(ed && typeof ed.getText === "function" && typeof ed.setText === "function");
+    ed.setText("hello there");
+    assert.equal(ed.getText(), "hello there");
+    assert.match(text(picker), /hello there/, "setText re-renders (cache invalidated)");
+    type(KEY.esc);
+    assert.equal((picker as any).editor, undefined, "hidden again after leaving Other");
+    assert.match(text(picker), /“hello there”/);
+  });
+
+  it("multi-char printable string in options mode lands in Other", () => {
+    const { picker, results, type } = makePicker([STORAGE]);
+    type("use postgres please");
+    assert.equal(results.length, 0);
+    assert.match(text(picker), /enter submit/);
+    assert.match(text(picker), /use postgres please/);
+    type(KEY.enter);
+    assert.equal((results[0] as any).answers[0].other, "use postgres please");
+  });
+
+  it("appends to an existing Other draft and works in multiSelect", () => {
+    const { picker, results, type } = makePicker([MULTI]);
+    type("4", "abc", KEY.esc);
+    type("def ghi");
+    type(KEY.enter);
+    assert.equal(results.length, 0);
+    type(KEY.down, KEY.enter); // Submit row
+    const r: any = results[0];
+    assert.equal(r.answers[0].other, "abc def ghi");
+  });
+
+  it("appends directly through .editor while Other is open", () => {
+    const { picker, results, type } = makePicker([STORAGE]);
+    type("4", "ab");
+    const ed = (picker as any).editor;
+    ed.setText(ed.getText() + " cd");
+    type(KEY.enter);
+    assert.equal((results[0] as any).answers[0].other, "ab cd");
+  });
+
+  it("single chars and key sequences keep their shortcut meaning", () => {
+    const { picker, results, type } = makePicker([STORAGE]);
+    type("x", " ", "j", KEY.down);
+    assert.equal(results.length, 0);
+    assert.doesNotMatch(text(picker), /enter submit/);
+    type("1");
+    assert.equal(results[0].kind, "answered");
+  });
+
+  it("on the submit tab injected text is not lost silently and answers nothing", () => {
+    const { picker, results, type } = makePicker([STORAGE, { ...STORAGE, header: "Two" }]);
+    type("1", "1");
+    assert.match(text(picker), /Review your answers/);
+    type("some dictated words");
+    assert.equal(results.length, 0);
+    assert.match(text(picker), /Go to a question to dictate/);
+    assert.match(text(picker), /Review your answers/);
+  });
+
+  it("is dropped by the typing guard while the picker has just opened", () => {
+    const { picker, type } = makePicker([STORAGE], { ready: false });
+    type("early words");
+    assert.doesNotMatch(text(picker), /enter submit/);
+  });
+});
+
 describe("AskPicker typing guard", () => {
   it("ignores input during the first 500 ms", () => {
     const { picker, results, clock } = makePicker([STORAGE], { ready: false });

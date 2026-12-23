@@ -221,6 +221,11 @@ type Row = { kind: "option"; index: number } | { kind: "other" } | { kind: "subm
 const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
 
+/** True for a multi-character string with no control/escape characters (typed-text injection, not a key). */
+export function isInjectedText(data: string): boolean {
+  return data.length > 1 && data.trim() !== "" && !/[\x00-\x1f\x7f-\x9f]/.test(data);
+}
+
 export class AskPicker implements Component, Focusable {
   private readonly qs: AskQuestion[];
   private readonly asker: string;
@@ -231,7 +236,7 @@ export class AskPicker implements Component, Focusable {
   private readonly now: () => number;
   private readonly openGuardMs: number;
   private readonly quietGuardMs: number;
-  private readonly editor: Editor;
+  private readonly inner: Editor;
 
   private tab = 0;
   private readonly cursor: number[];
@@ -279,9 +284,28 @@ export class AskPicker implements Component, Focusable {
         noMatch: (s) => t.fg("warning", s),
       },
     };
-    this.editor = new Editor(this.tui, editorTheme, { paddingX: 0 });
-    this.editor.onSubmit = (text) => this.submitOther(text);
+    this.inner = new Editor(this.tui, editorTheme, { paddingX: 0 });
+    this.inner.onSubmit = (text) => this.submitOther(text);
     this.scheduleReadyRender(this.openGuardMs);
+  }
+
+  /**
+   * Text-input surface for external injectors (e.g. the pi-dictate extension
+   * resolves `focused.editor` and does `getText()/setText()`). Only exposed
+   * while "Other" is open: while in options mode the inner editor is hidden, and
+   * openOther() resets it, so anything written there would be silently lost.
+   * setText refreshes the picker (its render cache would otherwise go stale).
+   */
+  get editor(): { getText(): string; setText(text: string): void } | undefined {
+    if (this.mode !== "other" || this.finished) return undefined;
+    return {
+      getText: () => this.inner.getText(),
+      setText: (text: string) => {
+        if (this.mode !== "other" || this.finished) return;
+        this.inner.setText(text);
+        this.refresh();
+      },
+    };
   }
 
   // Focusable: pass focus to the inner editor so the hardware cursor (IME,
@@ -291,7 +315,7 @@ export class AskPicker implements Component, Focusable {
   }
   set focused(value: boolean) {
     this._focused = value;
-    this.editor.focused = value && this.mode === "other";
+    this.inner.focused = value && this.mode === "other";
   }
 
   /** Close from outside (subagent answered elsewhere, abort, shutdown). */
@@ -310,7 +334,7 @@ export class AskPicker implements Component, Focusable {
 
   invalidate(): void {
     this.cache = null;
-    this.editor.invalidate?.();
+    this.inner.invalidate?.();
   }
 
   // ── state helpers ──
@@ -331,7 +355,7 @@ export class AskPicker implements Component, Focusable {
     this.finished = true;
     if (this.readyTimer) clearTimeout(this.readyTimer);
     this.readyTimer = null;
-    this.editor.focused = false;
+    this.inner.focused = false;
     this.onDone(result);
   }
 
@@ -388,7 +412,7 @@ export class AskPicker implements Component, Focusable {
     const n = this.qs.length + 1;
     this.tab = ((tab % n) + n) % n;
     this.mode = "options";
-    this.editor.focused = false;
+    this.inner.focused = false;
     this.warning = "";
     this.scroll = 0;
   }
@@ -396,8 +420,8 @@ export class AskPicker implements Component, Focusable {
   private openOther(q: number): void {
     this.mode = "other";
     this.cursor[q] = this.qs[q].options.length;
-    this.editor.setText(this.otherText[q]);
-    this.editor.focused = this._focused;
+    this.inner.setText(this.otherText[q]);
+    this.inner.focused = this._focused;
     this.warning = "";
   }
 
@@ -410,7 +434,7 @@ export class AskPicker implements Component, Focusable {
     }
     this.otherText[q] = text;
     this.mode = "options";
-    this.editor.focused = false;
+    this.inner.focused = false;
     const otherIndex = this.qs[q].options.length;
     if (this.qs[q].multiSelect) {
       this.checked[q].add(otherIndex);
@@ -481,19 +505,37 @@ export class AskPicker implements Component, Focusable {
 
     if (this.mode === "other") {
       if (this.keys.matches(data, "tui.select.cancel")) {
-        this.otherText[this.tab] = this.editor.getExpandedText();
+        this.otherText[this.tab] = this.inner.getExpandedText();
         this.mode = "options";
-        this.editor.focused = false;
+        this.inner.focused = false;
         this.refresh();
         return;
       }
-      this.editor.handleInput(data);
+      this.inner.handleInput(data);
       if (!this.finished) this.refresh();
       return;
     }
 
     if (this.keys.matches(data, "tui.select.cancel")) {
       this.finish({ kind: "dismissed" });
+      return;
+    }
+
+    // Injected text (dictation, e.g. pi-dictate calls handleInput with the whole
+    // transcript): a multi-char string of printable characters is never a key
+    // sequence, so route it into "Other". Single chars stay shortcuts (1-9, space...).
+    if (isInjectedText(data)) {
+      if (this.onSubmitTab) {
+        this.warning = "Go to a question to dictate or type an answer.";
+        this.refresh();
+        return;
+      }
+      const q = this.tab;
+      const existing = this.otherText[q];
+      this.openOther(q);
+      const sep = existing && !/\s$/.test(existing) ? " " : "";
+      this.inner.setText(existing + sep + data);
+      this.refresh();
       return;
     }
 
@@ -694,7 +736,7 @@ export class AskPicker implements Component, Focusable {
           }
           if (r.kind === "other" && this.mode === "other") {
             const ind = " ".repeat(Math.min(visibleWidth(prefix), Math.max(0, cw - 8)));
-            for (const l of this.editor.render(Math.max(4, cw - visibleWidth(ind)))) push(ind + l);
+            for (const l of this.inner.render(Math.max(4, cw - visibleWidth(ind)))) push(ind + l);
           }
         }
         if (isCursor) {
