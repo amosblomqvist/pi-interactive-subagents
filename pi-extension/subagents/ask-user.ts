@@ -222,7 +222,7 @@ const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
 
 /** True for a multi-character string with no control/escape characters (typed-text injection, not a key). */
-export function isInjectedText(data: string): boolean {
+function isInjectedText(data: string): boolean {
   return data.length > 1 && data.trim() !== "" && !/[\x00-\x1f\x7f-\x9f]/.test(data);
 }
 

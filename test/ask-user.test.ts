@@ -315,7 +315,7 @@ describe("AskPicker keys", () => {
   });
 });
 
-// ── typing guard ──
+// ── dictation / injected text ──
 
 describe("AskPicker dictation / injected text (pi-dictate)", () => {
   const MULTI: AskQuestion = { ...STORAGE, header: "Multi", multiSelect: true };
@@ -389,6 +389,8 @@ describe("AskPicker dictation / injected text (pi-dictate)", () => {
     assert.doesNotMatch(text(picker), /enter submit/);
   });
 });
+
+// ── typing guard ──
 
 describe("AskPicker typing guard", () => {
   it("ignores input during the first 500 ms", () => {
