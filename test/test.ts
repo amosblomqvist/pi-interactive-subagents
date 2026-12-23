@@ -1666,16 +1666,24 @@ describe("subagent-done.ts", () => {
       return { mock, restore };
     }
 
-    it("registers ask_question (and no caller_ping) with a single freeform question param", () => {
+    it("registers ask_question (and no caller_ping) with a required question and optional options", () => {
       const dir = createTestDir();
       const { mock, restore } = setupSubagentExtension(join(dir, "s.jsonl"));
       try {
         const names = mock.registeredTools.map((t) => t.name);
         assert.ok(names.includes("ask_question"));
         assert.ok(!names.includes("caller_ping"));
+        assert.ok(!names.includes("ask_user_question"), "subagents never get ask_user_question");
         const tool = mock.registeredTools.find((t) => t.name === "ask_question");
-        assert.deepEqual(Object.keys(tool.parameters.properties), ["question"]);
+        assert.deepEqual(Object.keys(tool.parameters.properties), ["question", "options"]);
+        assert.deepEqual(tool.parameters.required, ["question"]);
+        const opts = tool.parameters.properties.options;
+        assert.equal(opts.minItems, 2);
+        assert.equal(opts.maxItems, 4);
+        assert.deepEqual(Object.keys(opts.items.properties), ["label", "description"]);
+        assert.deepEqual(opts.items.required, ["label"]);
         assert.match(tool.description, /orchestrator/i);
+        assert.match(tool.description, /options/);
       } finally {
         restore();
         rmSync(dir, { recursive: true, force: true });
@@ -1703,8 +1711,44 @@ describe("subagent-done.ts", () => {
         assert.equal(payload.agent, "scout");
         // No .exit sidecar — the session is not exiting.
         assert.ok(!existsSync(`${sessionFile}.exit`));
+        assert.equal(payload.options, undefined, "no options key when none were given");
       } finally {
         restore();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("passes suggested options through the .ask file and keeps an .asking marker until a reply lands", async () => {
+      const dir = createTestDir();
+      const sessionFile = join(dir, "s.jsonl");
+      const handlers = new Map<string, Array<(...a: any[]) => void>>();
+      const tools: any[] = [];
+      const saved = { s: process.env.PI_SUBAGENT_SESSION, n: process.env.PI_SUBAGENT_NAME };
+      process.env.PI_SUBAGENT_SESSION = sessionFile;
+      process.env.PI_SUBAGENT_NAME = "worker";
+      try {
+        subagentDoneExtension({
+          on(e: string, h: any) {
+            if (!handlers.has(e)) handlers.set(e, []);
+            handlers.get(e)!.push(h);
+          },
+          registerTool(t: any) { tools.push(t); },
+          registerShortcut() {}, registerCommand() {}, getAllTools() { return []; },
+        } as any);
+        const tool = tools.find((t) => t.name === "ask_question");
+        const options = [
+          { label: "SQLite file (Recommended)", description: "Survives restarts" },
+          { label: "In memory" },
+        ];
+        await tool.execute("c", { question: "Where should the cache live?", options }, undefined, undefined, {});
+        const payload = JSON.parse(readFileSync(`${sessionFile}.ask`, "utf-8"));
+        assert.deepEqual(payload.options, options);
+        assert.ok(existsSync(`${sessionFile}.asking`), "marker written while the question is open");
+        (handlers.get("input") ?? []).forEach((h) => h());
+        assert.ok(!existsSync(`${sessionFile}.asking`), "marker removed once any reply lands");
+      } finally {
+        restoreEnvVar("PI_SUBAGENT_SESSION", saved.s);
+        restoreEnvVar("PI_SUBAGENT_NAME", saved.n);
         rmSync(dir, { recursive: true, force: true });
       }
     });

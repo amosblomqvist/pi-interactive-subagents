@@ -48,6 +48,20 @@ import {
   type PersistedSubagent,
 } from "./state.ts";
 import { loadExtensionConfig } from "./config.ts";
+import {
+  answerSummary,
+  askingMarkerPath,
+  firstLine,
+  formatAnswerForSubagent,
+  formatAnswersForAgent,
+  normalizeQuestions,
+  openAskPicker,
+  sanitizeText,
+  type AskQuestion,
+  type OpenPicker,
+  type PickerResult,
+  type QuestionAnswer,
+} from "./ask-user.ts";
 import { FOCUS_SHORTCUT, SubagentWidget } from "./widget.ts";
 
 import {
@@ -830,6 +844,8 @@ interface RunningSubagent {
    * subagent's pane (e.g. planner).
    */
   interactive: boolean;
+  /** When this module last delivered an ask_question from it (not persisted). */
+  askedAt?: number;
 }
 
 /** All currently running subagents, keyed by id. */
@@ -1786,26 +1802,369 @@ function deliverPendingQuestion(running: RunningSubagent): void {
     unlinkSync(askFile);
   } catch {}
   if (!payload?.question) return;
+  running.askedAt = Date.now();
 
   const name = running.name; // unique per session (deduped at spawn) — targets the reply
   const sessionId = existsSync(running.sessionFile) ? getSessionId(running.sessionFile) : null;
   const elapsed = Math.floor((Date.now() - running.startTime) / 1000);
-  const replyHint = `\n\nReply with subagent_message({ name: "${name}", message: "…" }) — the same name works whether it is still running or has since exited. It stays open until you reply.`;
+  const question = sanitizeText(payload.question, { multiline: true }) || String(payload.question);
+  const options = sanitizeAskOptions(payload.options);
 
   latestPi?.sendMessage(
     {
       customType: "subagent_question",
-      content: `Sub-agent "${name}" asks (${formatElapsed(elapsed)}):\n\n${payload.question}${replyHint}`,
+      content: formatSubagentQuestionMessage({ name, elapsed, question, options }),
       display: true,
       details: {
         name,
         agent: running.agent,
-        question: payload.question,
+        question,
+        ...(options.length > 0 ? { options } : {}),
         ...(sessionId ? { sessionId } : {}),
       },
     },
     { triggerTurn: true, deliverAs: "steer" },
   );
+}
+
+/** Suggested answers from an `.ask` file: sanitized, at most 4, never "Other". */
+function sanitizeAskOptions(raw: unknown): { label: string; description?: string }[] {
+  if (!Array.isArray(raw)) return [];
+  const out: { label: string; description?: string }[] = [];
+  for (const o of raw) {
+    const label = sanitizeText((o as any)?.label ?? (typeof o === "string" ? o : ""));
+    if (!label) continue;
+    const description = sanitizeText((o as any)?.description);
+    out.push(description ? { label, description } : { label });
+    if (out.length === 4) break;
+  }
+  return out;
+}
+
+/** The `subagent_question` message the parent agent reads: the question, its suggestions, and what to do. */
+function formatSubagentQuestionMessage(p: {
+  name: string;
+  elapsed: number;
+  question: string;
+  options: { label: string; description?: string }[];
+}): string {
+  const parts = [`Sub-agent "${p.name}" asks (${formatElapsed(p.elapsed)}):`, p.question];
+  if (p.options.length > 0) {
+    parts.push(
+      "Suggested answers:\n" +
+        p.options.map((o, i) => `${i + 1}. ${o.label}${o.description ? ` — ${o.description}` : ""}`).join("\n"),
+    );
+  }
+  parts.push(
+    "How to handle it:\n" +
+      `1. If the user's instructions, this conversation or the code already settle it, or it is something you should handle yourself (for example a missing tool or file), answer with subagent_message({ name: "${p.name}", message: "…" }) and do not interrupt the user.\n` +
+      `2. Otherwise call ask_user_question with subagent: "${p.name}". Use the suggested answers, improve them, or work out your own from context (recommended first). ` +
+      `The user's answer goes straight to "${p.name}" word for word — do not send it again.\n` +
+      "The subagent stays parked until it gets an answer.",
+  );
+  return parts.join("\n\n");
+}
+
+// ── ask_user_question: the picker flow ──
+
+const ASK_USER_TOOL = "ask_user_question";
+/** Pending picker records (subagent questions only), so an interrupted one is asked again once. */
+const ASK_PICKERS_FILE = "ask-pickers.json";
+
+interface PendingPicker {
+  id: string;
+  subagent: string;
+  sessionFile: string;
+  questions: AskQuestion[];
+  openedAt: number;
+  /** Already asked again once: never re-asked a second time. */
+  reasked?: boolean;
+}
+
+type AskOutcome =
+  | { kind: "answered"; answers: QuestionAnswer[]; delivered?: boolean; deliveryError?: string }
+  | { kind: "dismissed" }
+  | { kind: "settled"; reason: string }
+  | { kind: "interrupted"; reason: string; willReask: boolean }
+  | { kind: "unavailable"; reason: string }
+  | { kind: "error"; reason: string };
+
+/** Pickers open in this module, by record id. */
+const openPickers = new Map<string, OpenPicker>();
+/** One picker at a time: later questions wait for the earlier one to close. */
+let pickerChain: Promise<unknown> = Promise.resolve();
+
+function withPickerLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = pickerChain.then(fn, fn);
+  pickerChain = run.catch(() => {});
+  return run;
+}
+
+function pickersFile(): string | null {
+  return persistArtifactDir ? join(persistArtifactDir, ASK_PICKERS_FILE) : null;
+}
+
+function readPendingPickers(): PendingPicker[] {
+  const file = pickersFile();
+  if (!file || !existsSync(file)) return [];
+  try {
+    const data = JSON.parse(readFileSync(file, "utf-8"));
+    return Array.isArray(data) ? data.filter((p) => p && typeof p.id === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function writePendingPickers(list: PendingPicker[]): void {
+  const file = pickersFile();
+  if (!file) return;
+  try {
+    if (list.length === 0) {
+      if (existsSync(file)) unlinkSync(file);
+      return;
+    }
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify(list, null, 2));
+  } catch {}
+}
+
+function findRunningForAsk(name: string, sessionFile?: string): RunningSubagent | undefined {
+  return Array.from(runningSubagents.values()).find(
+    (r) => r.name === name && (!sessionFile || resolve(r.sessionFile) === resolve(sessionFile)),
+  );
+}
+
+function subagentIsAsking(running: RunningSubagent): boolean {
+  return existsSync(askingMarkerPath(running.sessionFile));
+}
+
+/**
+ * Why a subagent question no longer needs the user, or null while it does.
+ * `watchMarker`: the subagent's "asking" marker was seen (or a question was
+ * delivered from it), so its disappearance means it was answered elsewhere.
+ */
+function settledReason(name: string, sessionFile: string, watchMarker: boolean): string | null {
+  const running = findRunningForAsk(name, sessionFile);
+  if (!running) {
+    const failed = failedSubagents.get(name);
+    return failed
+      ? `subagent "${name}" has stopped (${failed.reason})`
+      : `subagent "${name}" is no longer running (it exited or its pane was closed)`;
+  }
+  if (watchMarker && !subagentIsAsking(running)) {
+    return `subagent "${name}" already got an answer (it was answered in its own pane or by another message)`;
+  }
+  return null;
+}
+
+/**
+ * Ask the user with the picker. With `subagent` set, the answer is steered
+ * into that subagent word for word, and the picker closes by itself if the
+ * question gets settled elsewhere first.
+ */
+async function runAskUser(
+  ctx: ExtensionContext,
+  params: { questions: unknown; subagent?: string },
+  opts: { signal?: AbortSignal; reask?: boolean; steer?: SteerSender } = {},
+): Promise<AskOutcome> {
+  if (ctx.mode !== "tui" || !ctx.hasUI) {
+    return { kind: "unavailable", reason: `no interactive terminal UI (mode: ${ctx.mode ?? "unknown"})` };
+  }
+  const normalized = normalizeQuestions(params.questions);
+  if ("error" in normalized) return { kind: "error", reason: normalized.error };
+  const questions = normalized.questions;
+  const subagentName = params.subagent?.trim() || undefined;
+
+  let sessionFile = "";
+  let watchMarker = false;
+  if (subagentName) {
+    const running = findRunningForAsk(subagentName);
+    if (!running) {
+      const reason = settledReason(subagentName, "", false) ?? `no running subagent named "${subagentName}"`;
+      return { kind: "settled", reason };
+    }
+    sessionFile = running.sessionFile;
+    watchMarker = subagentIsAsking(running) || running.askedAt !== undefined;
+  }
+
+  return withPickerLock(async () => {
+    if (opts.signal?.aborted) return { kind: "interrupted", reason: "the tool call was aborted", willReask: false };
+    if (subagentName) {
+      const reason = settledReason(subagentName, sessionFile, watchMarker);
+      if (reason) return { kind: "settled", reason };
+      if (subagentIsAsking(findRunningForAsk(subagentName, sessionFile)!)) watchMarker = true;
+    }
+
+    const id = Math.random().toString(16).slice(2, 10);
+    if (subagentName) {
+      writePendingPickers([
+        ...readPendingPickers().filter((p) => !(p.subagent === subagentName && p.sessionFile === sessionFile)),
+        { id, subagent: subagentName, sessionFile, questions, openedAt: Date.now(), ...(opts.reask ? { reasked: true } : {}) },
+      ]);
+    }
+    const dropRecord = () => writePendingPickers(readPendingPickers().filter((p) => p.id !== id));
+
+    const picker = openAskPicker(ctx.ui as any, { questions, asker: subagentName ?? "pi" });
+    openPickers.set(id, picker);
+    let settled: string | null = null;
+    const watch = subagentName
+      ? setInterval(() => {
+          const reason = settledReason(subagentName, sessionFile, watchMarker);
+          if (reason) {
+            settled = reason;
+            picker.close("settled");
+          }
+        }, 500)
+      : null;
+    const onAbort = () => picker.close("aborted");
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+
+    let result: PickerResult;
+    try {
+      result = await picker.result;
+    } finally {
+      if (watch) clearInterval(watch);
+      opts.signal?.removeEventListener("abort", onAbort);
+      openPickers.delete(id);
+    }
+
+    if (result.kind === "closed") {
+      if (result.reason === "settled" && settled) {
+        dropRecord();
+        return { kind: "settled", reason: settled };
+      }
+      // Aborted, shut down or UI reset: keep the record so it is asked again once.
+      const willReask = !!subagentName && !opts.reask;
+      if (!willReask) dropRecord();
+      const why =
+        result.reason === "aborted"
+          ? "the tool call was aborted"
+          : result.reason === "shutdown"
+            ? "pi is shutting down or reloading"
+            : result.reason === "ui-unavailable"
+              ? "the interactive UI is not available"
+              : "the picker was closed by a UI reset";
+      return { kind: "interrupted", reason: why, willReask };
+    }
+
+    dropRecord();
+    if (result.kind === "dismissed") return { kind: "dismissed" };
+
+    const answers = result.answers;
+    if (!subagentName) return { kind: "answered", answers };
+
+    const still = findRunningForAsk(subagentName, sessionFile);
+    if (!still) {
+      return {
+        kind: "answered",
+        answers,
+        delivered: false,
+        deliveryError: `subagent "${subagentName}" finished before the answer could be delivered`,
+      };
+    }
+    const steer = await handleSubagentSteer(
+      { name: subagentName, message: formatAnswerForSubagent(answers) },
+      opts.steer,
+    );
+    const err = (steer.details as any)?.error;
+    if (err) return { kind: "answered", answers, delivered: false, deliveryError: String(err) };
+    return { kind: "answered", answers, delivered: true };
+  });
+}
+
+/** Tool result for an outcome. Dismissal ends the turn (`terminate`). */
+function askOutcomeResult(outcome: AskOutcome, subagent?: string) {
+  const target = subagent ? `subagent "${subagent}"` : "";
+  let text: string;
+  switch (outcome.kind) {
+    case "answered": {
+      const body = formatAnswersForAgent(outcome.answers);
+      if (!subagent) text = `The user answered:\n${body}`;
+      else if (outcome.delivered) {
+        text =
+          `The user answered:\n${body}\n\nThis answer was ALREADY DELIVERED to ${target} word for word. ` +
+          `Do not send it again with subagent_message. Its result arrives as usual when it finishes.`;
+      } else {
+        text =
+          `The user answered:\n${body}\n\nThe answer was NOT delivered to ${target}: ${outcome.deliveryError}. ` +
+          `It was not resumed. Decide whether to pass the answer on with subagent_message (which resumes a finished subagent) or tell the user.`;
+      }
+      break;
+    }
+    case "dismissed":
+      text =
+        "The user dismissed the question without answering. Dismissing is not an answer: do not guess one and do not ask again. " +
+        "End your turn now and wait for the user's next message." +
+        (subagent ? ` ${target[0].toUpperCase()}${target.slice(1)} is still waiting; the user can answer in chat or in its pane.` : "");
+      break;
+    case "settled":
+      text = `No answer needed from the user: ${outcome.reason}. The picker was closed and nothing was sent.`;
+      break;
+    case "interrupted":
+      text =
+        `The question was interrupted before the user answered (${outcome.reason}).` +
+        (outcome.willReask
+          ? ` If ${target} is still waiting, the extension will ask the user again once by itself and deliver the answer — do not ask again.`
+          : "");
+      break;
+    case "unavailable":
+      text =
+        `${ASK_USER_TOOL} is unavailable: ${outcome.reason}. Ask the user in plain text instead, ` +
+        "or answer from context if you can.";
+      break;
+    case "error":
+      text = `${ASK_USER_TOOL} error: ${outcome.reason}`;
+      break;
+  }
+  return {
+    content: [{ type: "text" as const, text }],
+    details: { ...outcome, ...(subagent ? { subagent } : {}) } as AskOutcome & { subagent?: string },
+    ...(outcome.kind === "dismissed" ? { terminate: true } : {}),
+    ...(outcome.kind === "error" ? { isError: true } : {}),
+  };
+}
+
+/**
+ * Ask again, once, the subagent questions whose picker was interrupted (tool
+ * abort, reload, restart) while the subagent is still waiting. Runs outside a
+ * tool call: the answer is delivered and the parent gets a note, no new turn.
+ */
+function reaskInterruptedPickers(pi: ExtensionAPI): void {
+  try {
+    reaskInterruptedPickersUnsafe(pi);
+  } catch {
+    // A stale ctx (after shutdown or reload) throws on access: nothing to ask then.
+  }
+}
+
+function reaskInterruptedPickersUnsafe(pi: ExtensionAPI): void {
+  if (!isMainSession() || !persistArtifactDir) return;
+  const all = readPendingPickers();
+  const stale = all.filter((p) => !openPickers.has(p.id));
+  if (stale.length === 0) return;
+  const ctx = latestCtx;
+  if (!ctx || ctx.mode !== "tui") return;
+  writePendingPickers(all.filter((p) => openPickers.has(p.id)));
+  for (const p of stale) {
+    if (p.reasked) continue;
+    const running = findRunningForAsk(p.subagent, p.sessionFile);
+    if (!running || !subagentIsAsking(running)) continue;
+    void runAskUser(ctx, { questions: p.questions, subagent: p.subagent }, { reask: true })
+      .then((outcome) => {
+        if (outcome.kind === "interrupted" || outcome.kind === "unavailable") return;
+        const r = askOutcomeResult(outcome, p.subagent);
+        pi.sendMessage(
+          {
+            customType: "ask_user_answer",
+            content: `(Asked again after an interruption) ${r.content[0].text}`,
+            display: true,
+            details: { ...r.details, questions: p.questions },
+          },
+          { triggerTurn: false },
+        );
+      })
+      .catch(() => {});
+  }
 }
 
 // ── Exit detection ──
@@ -2335,6 +2694,193 @@ async function reattachSubagents(pi: ExtensionAPI, reason: string): Promise<void
   for (const deliver of deliveries) deliver();
 }
 
+const AskOptionSchema = Type.Object({
+  label: Type.String({
+    description:
+      "The answer as the user will see it: 1-5 words. Add ' (Recommended)' at the end of the first option's label when you recommend it.",
+  }),
+  description: Type.Optional(
+    Type.String({ description: "One short line: what choosing this means or its trade-off." }),
+  ),
+});
+
+const AskUserQuestionParams = Type.Object({
+  questions: Type.Array(
+    Type.Object({
+      question: Type.String({
+        description: "The full question, with enough context to answer it without reading the conversation. End with '?'.",
+      }),
+      header: Type.String({
+        description: "Very short label (1-3 words, max 12 characters) used as the picker title and tab, e.g. 'Storage'.",
+      }),
+      options: Type.Array(AskOptionSchema, {
+        minItems: 2,
+        maxItems: 4,
+        description:
+          "2-4 distinct answers, recommended first. Do NOT include an 'Other' option: the picker always adds one for a typed answer.",
+      }),
+      multiSelect: Type.Optional(
+        Type.Boolean({ description: "Allow choosing several options (default false). Use only when the answers are not exclusive." }),
+      ),
+    }),
+    { minItems: 1, maxItems: 4, description: "1-4 questions. Several questions are shown as tabs." },
+  ),
+  subagent: Type.Optional(
+    Type.String({
+      description:
+        "Name of the subagent whose ask_question you are passing on. The user's answer is then delivered to it automatically, word for word.",
+    }),
+  ),
+});
+
+/** A tool with this name from another extension, if any (we then stay out of its way). */
+function foreignAskUserTool(pi: ExtensionAPI): string | null {
+  try {
+    const tool = pi.getAllTools().find((t) => t.name === ASK_USER_TOOL);
+    if (!tool) return null;
+    const path = (tool as any).sourceInfo?.path ?? "";
+    return path && resolve(path).startsWith(SUBAGENTS_DIR) ? null : path || "another extension";
+  } catch {
+    return null;
+  }
+}
+
+function registerAskUserQuestion(pi: ExtensionAPI): void {
+  // Subagents never get it, whatever their tool list: they ask the parent with ask_question.
+  if (!isMainSession()) return;
+  const conflict = foreignAskUserTool(pi);
+  if (conflict) {
+    pi.on("session_start", (_e, ctx) => {
+      ctx.ui?.notify?.(
+        `pi-rex-subagents: "${ASK_USER_TOOL}" is already provided by ${conflict}; the subagent question picker is disabled.`,
+        "warning",
+      );
+    });
+    return;
+  }
+  // Another extension loaded after this one could still take the name: report it.
+  pi.on("session_start", (_e, ctx) => {
+    const other = foreignAskUserTool(pi);
+    if (other) {
+      ctx.ui?.notify?.(`pi-rex-subagents: "${ASK_USER_TOOL}" is also registered by ${other}. Remove one of them.`, "warning");
+    }
+  });
+
+  pi.registerTool({
+    name: ASK_USER_TOOL,
+    label: "Ask User",
+    description:
+      "Ask the user one to four multiple-choice questions in a picker (2-4 suggested answers each, plus an 'Other' field the picker adds for a typed answer). " +
+      "Use it instead of asking the user in prose, but only for decisions that are really the user's and would change the work: " +
+      "preferences, requirements or trade-offs you cannot settle from their instructions, the conversation or the code. " +
+      "Never use it to ask 'should I continue?' or to confirm something you can decide yourself. " +
+      "Put the recommended option first, with ' (Recommended)' at the end of its label. Never add an 'Other' option. " +
+      "When passing on a subagent's ask_question, set `subagent` to its name: the answer is delivered to it automatically, so do not send it again. " +
+      "If the user dismisses the picker, do not guess and do not ask again: end your turn and wait for their message.",
+    promptSnippet:
+      "Ask the user multiple-choice clarifying questions in a picker (instead of prose); pass on a subagent's question with `subagent` so the answer reaches it directly.",
+    promptGuidelines: [
+      "Use ask_user_question instead of asking the user a clarifying question in prose, and only for decisions that are really the user's and would change the work.",
+      "Never use ask_user_question to ask 'should I continue?', for permission to proceed, or for anything the user's instructions, the conversation or the code already settle.",
+      "In ask_user_question, put the recommended option first with ' (Recommended)' at the end of its label, and never include an 'Other' option (the picker adds it).",
+      "When a subagent asks a question (subagent_question), answer it yourself with subagent_message if you can; otherwise call ask_user_question with `subagent` set, and do not relay the user's answer again.",
+      "If ask_user_question reports that the user dismissed the question, do not guess an answer and do not ask again: end your turn.",
+    ],
+    parameters: AskUserQuestionParams,
+    executionMode: "sequential",
+
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      const subagent = params.subagent?.trim() || undefined;
+      const outcome = await runAskUser(ctx, { questions: params.questions, subagent }, { signal });
+      return askOutcomeResult(outcome, subagent);
+    },
+
+    renderCall(args, theme) {
+      const qs = Array.isArray((args as any)?.questions) ? ((args as any).questions as any[]) : [];
+      const asker = sanitizeText((args as any)?.subagent) || "pi";
+      const headers = qs.map((q) => sanitizeText(q?.header)).filter(Boolean).join(", ");
+      let text =
+        theme.fg("accent", "? ") +
+        theme.fg("toolTitle", theme.bold(`${asker} asks`)) +
+        (headers ? theme.fg("dim", ` · ${headers}`) : "");
+      if (qs.length === 1) {
+        const first = firstLine(sanitizeText(qs[0]?.question, { multiline: true }));
+        if (first) text += "\n" + theme.fg("muted", `  ${first}`);
+      }
+      return new Text(text, 0, 0);
+    },
+
+    renderResult(result, _opts, theme) {
+      const d = result.details as (AskOutcome & { subagent?: string }) | undefined;
+      if (!d || !(d as any).kind) {
+        const first = result.content[0] as { text?: unknown } | undefined;
+        return new Text(theme.fg("dim", typeof first?.text === "string" ? first.text : ""), 0, 0);
+      }
+      switch (d.kind) {
+        case "answered": {
+          const lines = d.answers.map(
+            (a) =>
+              theme.fg("success", "✓ ") +
+              theme.fg("accent", `${a.header}: `) +
+              theme.fg("text", answerSummary(a, { oneLine: true })),
+          );
+          if (d.subagent) {
+            lines.push(
+              d.delivered
+                ? theme.fg("dim", `  → delivered to ${d.subagent}`)
+                : theme.fg("warning", `  → not delivered to ${d.subagent}: ${d.deliveryError ?? "unknown error"}`),
+            );
+          }
+          return new Text(lines.join("\n"), 0, 0);
+        }
+        case "dismissed":
+          return new Text(
+            theme.fg("warning", "✕ dismissed") +
+              theme.fg("dim", d.subagent ? ` — ${d.subagent} is still waiting` : " — no answer"),
+            0,
+            0,
+          );
+        case "settled":
+          return new Text(theme.fg("dim", `○ closed: ${d.reason}`), 0, 0);
+        case "interrupted":
+          return new Text(
+            theme.fg("warning", `○ interrupted: ${d.reason}`) + (d.willReask ? theme.fg("dim", " — will ask again once") : ""),
+            0,
+            0,
+          );
+        case "unavailable":
+          return new Text(theme.fg("warning", `○ unavailable: ${d.reason}`), 0, 0);
+        default:
+          return new Text(theme.fg("error", `✗ ${(d as any).reason ?? "error"}`), 0, 0);
+      }
+    },
+  });
+
+  // Notes for pickers asked again after an interruption (outside a tool call).
+  pi.registerMessageRenderer("ask_user_answer", (message, _options, theme) => {
+    const d = message.details as any;
+    if (!d?.kind) return undefined;
+    return {
+      invalidate() {},
+      render(width: number): string[] {
+        const who = d.subagent ? `${d.subagent} asks` : "pi asks";
+        const lines = [theme.fg("accent", "? ") + theme.fg("toolTitle", theme.bold(who)) + theme.fg("dim", " (asked again)")];
+        if (d.kind === "answered") {
+          for (const a of d.answers ?? []) {
+            lines.push(theme.fg("success", "✓ ") + theme.fg("accent", `${a.header}: `) + answerSummary(a, { oneLine: true }));
+          }
+          lines.push(theme.fg(d.delivered ? "dim" : "warning", d.delivered ? `  → delivered to ${d.subagent}` : `  → not delivered: ${d.deliveryError ?? ""}`));
+        } else if (d.kind === "dismissed") {
+          lines.push(theme.fg("warning", "✕ dismissed"));
+        } else {
+          lines.push(theme.fg("dim", `○ ${d.reason ?? d.kind}`));
+        }
+        return lines.map((l) => truncateToWidth(l, width, "…"));
+      },
+    };
+  });
+}
+
 export const __test__ = {
   resetGroupContext() {
     groupContext = null;
@@ -2376,6 +2922,22 @@ export const __test__ = {
   contextWindowFor,
   formatUsageSegments,
   widgetIcon,
+  deliverPendingQuestion,
+  formatSubagentQuestionMessage,
+  runAskUser,
+  askOutcomeResult,
+  reaskInterruptedPickers,
+  readPendingPickers,
+  openPickers,
+  setPersistArtifactDir(dir: string | null) {
+    persistArtifactDir = dir;
+  },
+  setLatestPi(api: ExtensionAPI | null) {
+    latestPi = api;
+  },
+  resetPickerChain() {
+    pickerChain = Promise.resolve();
+  },
 };
 
 export default function subagentsExtension(pi: ExtensionAPI) {
@@ -2402,10 +2964,18 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     const reason = (event as any)?.reason ?? "startup";
     // Defer so pi finishes starting the session before results are delivered.
     setTimeout(() => {
-      void reattachSubagents(pi, reason).catch((err) => {
-        latestCtx?.ui?.notify?.(`Subagents: could not reattach: ${err?.message ?? String(err)}`, "warning");
-      });
+      void reattachSubagents(pi, reason)
+        .catch((err) => {
+          latestCtx?.ui?.notify?.(`Subagents: could not reattach: ${err?.message ?? String(err)}`, "warning");
+        })
+        // A picker interrupted by a reload or restart is asked again, once.
+        .then(() => reaskInterruptedPickers(pi));
     }, 0);
+  });
+
+  // A picker closed by an aborted tool call is asked again once pi is idle.
+  pi.on("agent_settled", () => {
+    if (isMainSession()) setTimeout(() => reaskInterruptedPickers(pi), 0);
   });
 
   // On shutdown the main session only stops watching: its subagents keep
@@ -2423,6 +2993,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       (globalThis as any)[STATUS_INTERVAL_KEY] = null;
     }
     stopViewWatch();
+    // Close open pickers first; their records stay so they are asked again once.
+    for (const picker of openPickers.values()) picker.close("shutdown");
 
     if (isMainSession()) {
       persistSessionState();
@@ -2691,6 +3263,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         return new Text(theme.fg("dim", text), 0, 0);
       },
     });
+
+  // ── ask_user_question tool (main session only) ──
+  registerAskUserQuestion(pi);
 
   // ── subagents_list tool ──
   pi.registerTool({
@@ -3294,16 +3869,35 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
         const contentLines = [header];
 
+        const question = sanitizeText(details.question, { multiline: true });
+        const opts: { label: string; description?: string }[] = Array.isArray(details.options)
+          ? details.options
+          : [];
+        const lineWidth = Math.max(1, width - 6);
         if (options.expanded) {
           contentLines.push("");
-          contentLines.push(details.question ?? "");
+          contentLines.push(question);
+          if (opts.length > 0) {
+            contentLines.push("");
+            opts.forEach((o, i) => {
+              const label = sanitizeText(o?.label);
+              const desc = sanitizeText(o?.description);
+              contentLines.push(`${theme.fg("accent", `${i + 1}.`)} ${label}${desc ? theme.fg("dim", ` — ${desc}`) : ""}`);
+            });
+          }
           contentLines.push("");
           contentLines.push(
-            theme.fg("dim", `Reply: subagent_message({ name: "${name}", message: "…" })`),
+            theme.fg(
+              "dim",
+              `Answer: subagent_message({ name: "${name}", … }) if settled, else ask_user_question({ subagent: "${name}", … })`,
+            ),
           );
         } else {
-          const preview = (details.question ?? "").split("\n")[0].slice(0, width - 10);
-          contentLines.push(theme.fg("dim", preview));
+          contentLines.push(theme.fg("dim", truncateToWidth(firstLine(question), lineWidth, "…")));
+          if (opts.length > 0) {
+            const list = opts.map((o, i) => `${i + 1}. ${sanitizeText(o?.label)}`).join("  ");
+            contentLines.push(theme.fg("muted", truncateToWidth(list, lineWidth, "…")));
+          }
           contentLines.push(theme.fg("muted", keyHint("app.tools.expand", "to expand")));
         }
 

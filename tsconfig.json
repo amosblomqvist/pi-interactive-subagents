@@ -14,6 +14,7 @@
   "files": [
     "pi-extension/subagents/index.ts",
     "pi-extension/subagents/subagent-done.ts",
+    "pi-extension/subagents/ask-user.ts",
     "pi-extension/subagents/tools/safe-bash.ts"
   ]
 }

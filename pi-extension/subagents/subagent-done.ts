@@ -19,8 +19,9 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Box, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { writeFileSync } from "node:fs";
+import { existsSync, unlinkSync, writeFileSync } from "node:fs";
 import { createSubagentActivityRecorder } from "./activity.ts";
+import { askingMarkerPath } from "./ask-user.ts";
 
 export function shouldMarkUserTookOver(agentStarted: boolean): boolean {
   return agentStarted;
@@ -253,9 +254,20 @@ export default function (pi: ExtensionAPI) {
   let lastRunMessages: any[] | undefined;
 
   function clearQuestionStatus(): void {
+    clearAskingMarker();
     if (!questionStatusShown) return;
     questionStatusShown = false;
     statusWriter(formatQuestionClear());
+  }
+
+  // The parent watches this marker to notice a question answered here, in the pane.
+  function clearAskingMarker(): void {
+    const sessionFile = process.env.PI_SUBAGENT_SESSION;
+    if (!sessionFile) return;
+    try {
+      const marker = askingMarkerPath(sessionFile);
+      if (existsSync(marker)) unlinkSync(marker);
+    } catch {}
   }
 
   // Show widget + status bar on session start
@@ -430,23 +442,42 @@ export default function (pi: ExtensionAPI) {
       "Ask the orchestrator (the parent agent that spawned you) a single question and pause until they reply. " +
       "Use this when requirements are ambiguous, a decision would materially affect your work, you're blocked, " +
       "or you need information or confirmation only the orchestrator has. Prefer asking over guessing. " +
+      "When the choice is between known alternatives, pass them as `options` (2-4 concrete answers, your recommendation first); " +
+      "the orchestrator may show them to the user as a picker. Leave `options` out when the question is truly open. " +
       "Your session stays open while you wait — the answer arrives as your next message, then you continue. " +
       "Ask exactly one question per call; make separate calls for unrelated questions.",
     promptSnippet:
       "Use this tool to ask the orchestrator one clarifying, missing-requirement, preference, or decision question before continuing — instead of guessing.",
     promptGuidelines: [
-      "Ask exactly one question per tool call.",
+      "Ask exactly one question per ask_question call.",
       "If you need answers to multiple things, make separate ask_question calls instead of bundling them.",
-      "Prefer this tool over guessing when requirements, preferences, or implementation choices are unclear.",
-      "Use it when multiple valid paths exist and the right one depends on the orchestrator's intent.",
-      "Give enough context in the question that the orchestrator can answer without re-reading your whole task.",
-      "After asking, stop and wait — the reply will arrive as your next message.",
+      "Prefer ask_question over guessing when requirements, preferences, or implementation choices are unclear.",
+      "Use ask_question when multiple valid paths exist and the right one depends on the orchestrator's intent.",
+      "Give enough context in an ask_question that the orchestrator can answer without re-reading your whole task.",
+      "When an ask_question is a choice between known alternatives, pass 2-4 concrete answers as `options` (recommended first, each with a short description of its trade-off); leave `options` out for an open question. Never add an 'Other' option.",
+      "After calling ask_question, stop and wait — the reply will arrive as your next message.",
     ],
     parameters: Type.Object({
       question: Type.String({
         description:
-          "The single freeform question to ask the orchestrator. Include enough context to answer it directly.",
+          "The single question to ask the orchestrator. Include enough context to answer it directly.",
       }),
+      options: Type.Optional(
+        Type.Array(
+          Type.Object({
+            label: Type.String({ description: "A concrete answer in 1-5 words." }),
+            description: Type.Optional(
+              Type.String({ description: "One short line: what this answer means or its trade-off." }),
+            ),
+          }),
+          {
+            minItems: 2,
+            maxItems: 4,
+            description:
+              "Suggested answers when the choice is between known alternatives (2-4, recommended first). Omit for an open question. Do not include 'Other'.",
+          },
+        ),
+      ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
       const sessionFile = process.env.PI_SUBAGENT_SESSION;
@@ -465,11 +496,22 @@ export default function (pi: ExtensionAPI) {
       // Show the question as needing attention in Rex until it is answered.
       questionStatusShown = true;
       statusWriter(formatQuestionStatus(params.question, process.env.PI_SUBAGENT_NAME ?? ""));
+      const options = Array.isArray(params.options)
+        ? params.options
+            .filter((o) => o && typeof o.label === "string" && o.label.trim())
+            .slice(0, 4)
+            .map((o) => (o.description ? { label: o.label, description: o.description } : { label: o.label }))
+        : [];
       const askData = {
         name: process.env.PI_SUBAGENT_NAME ?? "subagent",
         agent: process.env.PI_SUBAGENT_AGENT ?? "",
         question: params.question,
+        ...(options.length > 0 ? { options } : {}),
       };
+      // The marker first: the parent may read the .ask file at once and then check it.
+      try {
+        writeFileSync(askingMarkerPath(sessionFile), JSON.stringify({ ...askData, askedAt: Date.now() }));
+      } catch {}
       writeFileSync(`${sessionFile}.ask`, JSON.stringify(askData));
 
       return {
@@ -481,14 +523,18 @@ export default function (pi: ExtensionAPI) {
               "assume an answer. Their reply will arrive as your next message.",
           },
         ],
-        details: { question: params.question },
+        details: { question: params.question, ...(options.length > 0 ? { options } : {}) },
       };
     },
 
     renderCall(args, theme) {
-      const text =
+      let text =
         theme.fg("toolTitle", theme.bold("ask_question ")) +
         theme.fg("muted", String((args as any).question ?? ""));
+      const opts = Array.isArray((args as any).options) ? ((args as any).options as any[]) : [];
+      if (opts.length > 0) {
+        text += "\n" + theme.fg("dim", "  " + opts.map((o, i) => `${i + 1}. ${String(o?.label ?? "")}`).join("  "));
+      }
       return new Text(text, 0, 0);
     },
   });
