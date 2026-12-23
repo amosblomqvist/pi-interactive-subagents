@@ -55,7 +55,8 @@ The mouse works in pi's fullscreen mode. In regular mode the terminal keeps mous
 | `subagent` | Spawn a sub-agent in its own Rex pane (async) |
 | `subagent_message` | Message a sub-agent by name. Steers it if it is running, resumes its session if it has finished |
 | `subagents_list` | List available agent definitions |
-| `ask_question` | *(sub-agent sessions only)* Ask the orchestrator a question and wait for the reply |
+| `ask_user_question` | *(main session only)* Ask the user 1–4 multiple-choice questions in a picker. With `subagent`, the answer goes straight to that sub-agent |
+| `ask_question` | *(sub-agent sessions only)* Ask the orchestrator a question, optionally with suggested answers, and wait for the reply |
 
 ### Spawning
 
@@ -87,9 +88,73 @@ Every spawn records name → session file in `artifacts/<sessionId>/subagent-reg
 
 ### ask_question
 
-A sub-agent can ask its orchestrator one freeform question. The session **stays open** (parked as `waiting`). The parent is notified with the sub-agent's name and replies with `subagent_message({ name, message })`. The reply arrives as the sub-agent's next turn.
+A sub-agent can ask its orchestrator one question. When the choice is between known alternatives it passes 2–4 suggested answers as `options` (`label`, optional `description`, recommended first); an open question leaves them out. The session **stays open** (parked as `waiting`). Sub-agents always ask the parent, never the user directly.
 
-While the question is unanswered, the sub-agent reports its own [program status](https://www.superlogical.com/rex/docs/build/program-status) record (`id=pi-subagent.question`, `state=blocked`, `kind=question`, with the question's first line as the message), so Rex shows the pane as needing attention. The record clears as soon as an answer arrives by any route. pi's own working/done/error status (its root record) is untouched.
+```typescript
+ask_question({
+  question: "Where should the session cache live?",
+  options: [
+    { label: "SQLite file", description: "Survives restarts, no server to run" },
+    { label: "In memory", description: "Fastest, lost when the app stops" },
+  ],
+});
+```
+
+The parent gets a `subagent_question` message with the question and the suggestions, then:
+
+1. If the user's instructions, the conversation or the code already settle it, or it's something the parent should handle (a missing tool, say), it answers with `subagent_message({ name, message })` without interrupting you.
+2. Otherwise it calls `ask_user_question` with `subagent: "<name>"`, reusing, improving or replacing the suggestions. The picker opens in **your main pane** (never in the sub-agent's), and your answer is steered into the sub-agent word for word by the extension. The parent is told it was already delivered.
+
+While the question is unanswered, the sub-agent reports its own [program status](https://www.superlogical.com/rex/docs/build/program-status) record (`id=pi-subagent.question`, `state=blocked`, `kind=question`, with the question's first line as the message), so Rex shows the pane as needing attention. The record clears as soon as an answer arrives by any route. pi's own working/done/error status (its root record) is untouched. The sub-agent also keeps a `<session>.asking` marker until it is answered; the parent watches it to notice an answer typed in the sub-agent's pane.
+
+### ask_user_question
+
+The orchestrator's way to ask *you* a clarifying question, like Claude Code's `AskUserQuestion`: a picker with 2–4 suggested answers plus **Other**. It is registered only in the main session; sub-agents never get it.
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `questions` | array, 1–4 | Each has `question`, `header` (short label: picker title and tab), `options` (2–4 `{ label, description? }`, recommended first with " (Recommended)"; never "Other") and `multiSelect` (default `false`) |
+| `subagent` | string, optional | The sub-agent whose question this passes on. Your answer is delivered to it automatically |
+
+```
+╭─ worker asks · Storage ──────────────────────────────────╮
+│                                                          │
+│  Where should the session cache live?                    │
+│                                                          │
+│  ❯ ● 1. SQLite file (Recommended)                        │
+│         Survives restarts, no server to run              │
+│    ○ 2. In memory                                        │
+│         Fastest, lost when the app stops                 │
+│    ○ 3. Other…                                           │
+│         Type your own answer                             │
+│                                                          │
+│  ↑↓ move · enter choose · 1-3 pick · esc dismiss         │
+╰──────────────────────────────────────────────────────────╯
+```
+
+It replaces the chatbox until you answer, and Rex shows the main pane as blocked (`kind=question`) meanwhile. Your draft, including chatbox image and paste chips, comes back afterwards.
+
+| Key | In the picker |
+| --- | --- |
+| ↑/↓ | Move (wraps) |
+| Enter | Choose. On **Other**, open a text field. In multi-select, confirm on the **Submit** row |
+| 1–N | Pick directly (multi-select: toggle) |
+| Space | Multi-select: toggle `[ ]` / `[x]` |
+| Tab, Shift+Tab, ←/→ | Several questions: switch tabs, including the final **Submit** tab where you can review and go back |
+| Esc | Dismiss. In the Other field: back to the options, keeping what you typed |
+
+In the Other field, Enter submits (an empty answer does nothing) and Shift+Enter adds a line; accents, dead keys, IME and pasted text work. Keys come from your keybindings (`tui.select.*`, `tui.input.*`). **Typing guard:** the picker ignores all input until it has been open 500 ms and you have paused typing for 300 ms, so a picker that pops up while you type can't be answered by accident.
+
+What happens next:
+
+- **Answered** with `subagent`: steered into the sub-agent with the question and a note that you answered. The parent sees your choice and that it was delivered. If delivery fails or the sub-agent has finished, your answer is returned to the parent with the reason, and nothing is resumed automatically.
+- **Answered** without `subagent`: your choices go back to the agent.
+- **Esc**: not an answer. The agent is told not to guess or ask again, and its turn ends (`terminate: true`, which only takes effect when every tool call in that batch ends the turn). A sub-agent stays parked; answer it in chat or in its pane.
+- **Settled elsewhere**: if you answer in the sub-agent's pane, or it exits or its pane closes while the picker is open, the picker closes and the parent is told why.
+- **Interrupted** (tool abort, pi restart, UI reset): the picker closes cleanly. If the sub-agent is still waiting, you are asked again once, when pi is idle; the parent gets a note with the outcome but no new turn.
+- **No TUI** (`-p`, `--mode json`, `--mode rpc`): an "unavailable" result, immediately.
+
+Several pending questions are shown one after another (`executionMode: "sequential"` plus a queue), never stacked. The transcript shows each answer compactly, e.g. `✓ Storage: SQLite file`. If another extension already registers `ask_user_question`, this one is not registered and pi shows a warning.
 
 ## Bundled agents
 

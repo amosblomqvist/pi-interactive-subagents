@@ -167,3 +167,25 @@ pi's own root record in a child was `{"state":"done"}` after its turn, which is 
 rex block inspect "$REX_BLOCK" --json
 → {"session_id":"session:…","block":{"block_id":"…","placement":"placed","window_id":"window:…",…},"api":…}
 ```
+
+## The question picker (`ask_user_question`), checked against pi 1.11.0
+
+Read from the installed pi (`docs/extensions.md`, `docs/tui.md`, `dist/modes/interactive/interactive-mode.js`,
+`pi-agent-core/dist/agent-loop.js`):
+
+- **Inline `ctx.ui.custom()`** pushes the component onto pi's dialog stack in the editor slot. Before showing it,
+  pi saves `editor.getExpandedText?.() ?? editor.getText()` and calls `editor.setText(saved)` when `done()` runs.
+  The chatbox's `getExpandedText()` returns readable chip labels and its `setText()` turns them back into chips,
+  so the draft, chips included, comes back without help. Only the cursor position is reset (to the end).
+- **`blocked: { kind: "question", message }`** is reported while the inline component is the visible dialog.
+- **`executionMode: "sequential"`** on any tool in a batch makes pi run the whole batch sequentially.
+- **`terminate: true`** skips the follow-up LLM call only when *every* finalized result of the batch terminates,
+  and steering messages that are already queued still start a turn.
+- **`/reload` is refused while the agent is streaming** ("Wait for the current response to finish before
+  reloading."), and a tool call keeps it streaming. While the picker is focused, `/reload` can't be typed either.
+  So a picker opened by the tool can't be under a `/reload`; what can interrupt it is a tool abort, pi exiting
+  (SIGTERM/SIGHUP run a graceful shutdown that emits `session_shutdown`), or a UI reset
+  (`resetExtensionUI()` disposes dialogs **without** calling `done()`; the picker reports that from `dispose()`).
+  Each of these keeps a record in `artifacts/<sessionId>/ask-pickers.json`, and the question is asked again once,
+  when pi is idle, if the sub-agent is still waiting.
+- In RPC mode `custom()` resolves `undefined`; the tool checks `ctx.mode === "tui"` first and returns "unavailable".
