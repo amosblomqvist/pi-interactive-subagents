@@ -2062,11 +2062,16 @@ async function runAskUser(
         deliveryError: `subagent "${subagentName}" finished before the answer could be delivered`,
       };
     }
-    const steer = await handleSubagentSteer(
-      { name: subagentName, message: formatAnswerForSubagent(answers) },
-      opts.steer,
-    );
-    const err = (steer.details as any)?.error;
+    let err: unknown;
+    try {
+      const steer = await handleSubagentSteer(
+        { name: subagentName, message: formatAnswerForSubagent(answers) },
+        opts.steer,
+      );
+      err = (steer.details as any)?.error;
+    } catch (e: any) {
+      err = e?.message ?? String(e);
+    }
     if (err) return { kind: "answered", answers, delivered: false, deliveryError: String(err) };
     return { kind: "answered", answers, delivered: true };
   });
@@ -2129,15 +2134,15 @@ function askOutcomeResult(outcome: AskOutcome, subagent?: string) {
  * abort, reload, restart) while the subagent is still waiting. Runs outside a
  * tool call: the answer is delivered and the parent gets a note, no new turn.
  */
-function reaskInterruptedPickers(pi: ExtensionAPI): void {
+function reaskInterruptedPickers(pi: ExtensionAPI, steer?: SteerSender): void {
   try {
-    reaskInterruptedPickersUnsafe(pi);
+    reaskInterruptedPickersUnsafe(pi, steer);
   } catch {
     // A stale ctx (after shutdown or reload) throws on access: nothing to ask then.
   }
 }
 
-function reaskInterruptedPickersUnsafe(pi: ExtensionAPI): void {
+function reaskInterruptedPickersUnsafe(pi: ExtensionAPI, steer?: SteerSender): void {
   if (!isMainSession() || !persistArtifactDir) return;
   const all = readPendingPickers();
   const stale = all.filter((p) => !openPickers.has(p.id));
@@ -2149,7 +2154,7 @@ function reaskInterruptedPickersUnsafe(pi: ExtensionAPI): void {
     if (p.reasked) continue;
     const running = findRunningForAsk(p.subagent, p.sessionFile);
     if (!running || !subagentIsAsking(running)) continue;
-    void runAskUser(ctx, { questions: p.questions, subagent: p.subagent }, { reask: true })
+    void runAskUser(ctx, { questions: p.questions, subagent: p.subagent }, { reask: true, steer })
       .then((outcome) => {
         if (outcome.kind === "interrupted" || outcome.kind === "unavailable") return;
         const r = askOutcomeResult(outcome, p.subagent);
