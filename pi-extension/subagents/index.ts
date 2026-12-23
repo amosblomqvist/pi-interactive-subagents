@@ -48,6 +48,7 @@ import {
   type PersistedSubagent,
 } from "./state.ts";
 import { loadExtensionConfig } from "./config.ts";
+import { FOCUS_SHORTCUT, SubagentWidget } from "./widget.ts";
 
 import {
   countSessionEntryLines,
@@ -867,6 +868,10 @@ let latestPi: ExtensionAPI | null = null;
 /** Interval timer for widget re-renders. */
 let widgetInterval: ReturnType<typeof setInterval> | null = null;
 
+/** The mounted box. Kept across refreshes so it can hold keyboard focus. */
+let widget: SubagentWidget | null = null;
+let widgetTui: { requestRender(): void } | null = null;
+
 /** Interval timer for status transition checks. */
 let statusInterval: ReturnType<typeof setInterval> | null = null;
 
@@ -929,18 +934,36 @@ function borderTop(title: string, info: string, width: number): string {
 /**
  * Build the bordered bottom line: ╰──────────────────╯
  */
-function borderBottom(width: number): string {
+function borderBottom(width: number, hint = ""): string {
   if (width <= 0) return "";
   if (width === 1) return `${ACCENT}╰${RST}`;
 
   const inner = Math.max(0, width - 2);
+  const hintPart = hint ? ` ${hint} ─` : "";
+  if (hintPart && visibleWidth(hintPart) < inner) {
+    return `${ACCENT}╰${"─".repeat(inner - visibleWidth(hintPart))}${hintPart}╯${RST}`;
+  }
   return `${ACCENT}╰${"─".repeat(inner)}╯${RST}`;
+}
+
+/**
+ * Highlight a row built by borderLine, leaving its two border characters alone.
+ * Reverse video plus an arrow, not the theme's `selectedBg`: that rendered with
+ * no visible background when tested in a live pi session.
+ */
+function highlightRow(line: string): string {
+  const edge = `${ACCENT}│${RST}`;
+  if (!line.startsWith(edge) || line.length < edge.length * 2) return line;
+  const inner = line.slice(edge.length, -edge.length).replace(/^ /, "→");
+  // Every reset inside the row would also end the reverse video: turn it back on.
+  return `${edge}\x1b[7m${inner.replace(/\x1b\[0?m/g, `${RST}\x1b[7m`)}${RST}${edge}`;
 }
 
 function renderSubagentWidgetLines(
   agents: RunningSubagent[],
   width: number,
   failed: FailedSubagent[] = [],
+  view: { selected?: number | null; hint?: string } = {},
 ): string[] {
   const count = agents.length;
   const title = "Subagents";
@@ -969,7 +992,11 @@ function renderSubagentWidgetLines(
     lines.push(borderLine(left, " /subagents-clear ", width));
   }
 
-  lines.push(borderBottom(width));
+  if (view.selected != null && lines[view.selected + 1]) {
+    lines[view.selected + 1] = highlightRow(lines[view.selected + 1]);
+  }
+
+  lines.push(borderBottom(width, view.hint));
   return lines;
 }
 
@@ -986,22 +1013,69 @@ function updateWidget() {
     return;
   }
 
+  if (widget) {
+    widgetTui?.requestRender();
+    return;
+  }
+
   latestCtx.ui.setWidget(
     "subagent-status",
-    (_tui: any, _theme: any) => {
-      return {
-        invalidate() {},
-        render(width: number) {
-          return renderSubagentWidgetLines(
-            Array.from(runningSubagents.values()),
-            width,
-            Array.from(failedSubagents.values()),
-          );
+    (tui) => {
+      const mounted: SubagentWidget = new SubagentWidget(tui, {
+        names: () => [...runningSubagents.values(), ...failedSubagents.values()].map((a) => a.name),
+        render: (width, selected) =>
+          renderSubagentWidgetLines([...runningSubagents.values()], width, [...failedSubagents.values()], {
+            selected,
+            hint: selected === null ? `${FOCUS_SHORTCUT} to select` : "↑↓ select · enter open · esc back",
+          }),
+        onOpen: (name) => {
+          if (latestCtx) void focusSubagentByName(name, latestCtx);
         },
-      };
+        onDispose: () => {
+          // Also runs when pi clears widgets itself (reload, session switch).
+          if (widget === mounted) {
+            widget = null;
+            widgetTui = null;
+          }
+        },
+      });
+      widget = mounted;
+      widgetTui = tui;
+      return mounted;
     },
     { placement: "aboveEditor" },
   );
+}
+
+function commandGroupContext(ctx: ExtensionContext): GroupContext | null {
+  if (!isRexAvailable()) {
+    ctx.ui.notify(rexSetupHint(), "error");
+    return null;
+  }
+  return getGroupContext(ctx.sessionManager.getSessionId());
+}
+
+function subagentPaneId(name: string): string | undefined {
+  return [...runningSubagents.values()].find((r) => r.name === name)?.blockId ?? failedSubagents.get(name)?.blockId;
+}
+
+async function focusSubagentByName(name: string, ctx: ExtensionContext): Promise<void> {
+  const gctx = commandGroupContext(ctx);
+  if (!gctx) return;
+  const blockId = subagentPaneId(name);
+  if (!blockId) {
+    const names = [...runningSubagents.values()].map((r) => r.name);
+    ctx.ui.notify(
+      `No subagent pane named "${name}".${names.length ? ` Running: ${names.join(", ")}.` : ""}`,
+      "warning",
+    );
+    return;
+  }
+  try {
+    await focusSubagentBlock(gctx, blockId);
+  } catch (err: any) {
+    ctx.ui.notify(`Could not focus "${name}": ${err?.message ?? String(err)}`, "error");
+  }
 }
 
 /**
@@ -2266,6 +2340,10 @@ export const __test__ = {
     groupContext = null;
     groupSessionId = null;
   },
+  setLatestCtx(ctx: ExtensionContext | null) {
+    latestCtx = ctx;
+  },
+  updateWidget,
   borderLine,
   renderSubagentWidgetLines,
   loadAgentDefaults,
@@ -2942,14 +3020,6 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
   const VIEW_ACTIONS: ViewAction[] = ["minimize", "restore", "enlarge", "dock", "float"];
 
-  function commandGroupContext(ctx: ExtensionContext): GroupContext | null {
-    if (!isRexAvailable()) {
-      ctx.ui.notify(rexSetupHint(), "error");
-      return null;
-    }
-    return getGroupContext(ctx.sessionManager.getSessionId());
-  }
-
   pi.registerCommand("subagents-view", {
     description: "Arrange subagent panes: /subagents-view minimize|restore|enlarge|dock|float",
     getArgumentCompletions: (prefix: string) => {
@@ -2974,61 +3044,24 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     },
   });
 
-  function subagentPaneId(name: string): string | undefined {
-    return [...runningSubagents.values()].find((r) => r.name === name)?.blockId ?? failedSubagents.get(name)?.blockId;
-  }
-
-  async function focusSubagentByName(name: string, ctx: ExtensionContext): Promise<void> {
-    const gctx = commandGroupContext(ctx);
-    if (!gctx) return;
-    const blockId = subagentPaneId(name);
-    if (!blockId) {
-      const names = [...runningSubagents.values()].map((r) => r.name);
-      ctx.ui.notify(
-        `No subagent pane named "${name}".${names.length ? ` Running: ${names.join(", ")}.` : ""}`,
-        "warning",
-      );
-      return;
-    }
-    try {
-      await focusSubagentBlock(gctx, blockId);
-    } catch (err: any) {
-      ctx.ui.notify(`Could not focus "${name}": ${err?.message ?? String(err)}`, "error");
-    }
-  }
-
-  let pickerOpen = false;
-
-  /** List running and failed subagents; Enter focuses the selected pane. */
-  async function pickSubagent(ctx: ExtensionContext): Promise<void> {
-    if (!ctx.hasUI || pickerOpen) return;
-    const entries = [
-      ...[...runningSubagents.values()].map((r) => ({ name: r.name, agent: r.agent, state: "running" })),
-      ...[...failedSubagents.values()].map((f) => ({ name: f.name, agent: f.agent, state: "failed" })),
-    ];
-    if (entries.length === 0) {
+  /** Move keyboard focus into the Subagents box. */
+  function focusWidget(ctx: ExtensionContext): void {
+    if (runningSubagents.size === 0 && failedSubagents.size === 0) {
       ctx.ui.notify("No subagent panes are open.", "info");
       return;
     }
-    const labels = entries.map((e) => `${e.name}${e.agent ? ` (${e.agent})` : ""} · ${e.state}`);
-    pickerOpen = true;
-    let choice: string | undefined;
-    try {
-      choice = await ctx.ui.select("Go to subagent", labels);
-    } finally {
-      pickerOpen = false;
-    }
-    const entry = choice === undefined ? undefined : entries[labels.indexOf(choice)];
-    if (entry) await focusSubagentByName(entry.name, ctx);
+    if (!widget) updateWidget();
+    if (widget) widget.focus();
+    else ctx.ui.notify("Usage: /subagent-focus <name>", "warning");
   }
 
-  pi.registerShortcut("ctrl+alt+s", {
-    description: "Pick a subagent and focus its pane",
-    handler: pickSubagent,
+  pi.registerShortcut(FOCUS_SHORTCUT, {
+    description: "Select a subagent in the Subagents box",
+    handler: focusWidget,
   });
 
   pi.registerCommand("subagent-focus", {
-    description: "Focus a subagent's pane (restores the layer if minimized): /subagent-focus [name], no name opens a picker",
+    description: "Focus a subagent's pane (restores the layer if minimized): /subagent-focus [name], no name selects in the Subagents box",
     getArgumentCompletions: (prefix: string) => {
       const names = [
         ...[...runningSubagents.values()].map((r) => r.name),
@@ -3042,7 +3075,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     handler: async (args, ctx) => {
       const name = args.trim();
       if (name) await focusSubagentByName(name, ctx);
-      else await pickSubagent(ctx);
+      else focusWidget(ctx);
     },
   });
 

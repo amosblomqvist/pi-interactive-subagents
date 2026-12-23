@@ -53,7 +53,10 @@ import subagentDoneExtension, {
   QUESTION_STATUS_ID,
 } from "../pi-extension/subagents/subagent-done.ts";
 import * as subagentsModule from "../pi-extension/subagents/index.ts";
+import { visibleWidth } from "@earendil-works/pi-tui";
+import { createStatusState } from "../pi-extension/subagents/status.ts";
 import { FakeRex } from "./fake-rex.ts";
+import { SubagentWidget } from "../pi-extension/subagents/widget.ts";
 
 const testApi = (subagentsModule as any).__test__;
 
@@ -74,6 +77,109 @@ function makeCtx(stateDir: string, overrides: Partial<GroupContext> = {}): Group
     ...overrides,
   };
 }
+
+const DOWN = "\x1b[B";
+
+/** Just enough of pi's UI to mount a widget and track keyboard focus. */
+function fakeUi() {
+  const typed: string[] = [];
+  const editor: any = { focused: true, render: () => [], invalidate() {}, handleInput: (d: string) => typed.push(d) };
+  const tui: any = {
+    focus: editor,
+    getFocusedComponent() { return this.focus; },
+    setFocus(c: any) {
+      if (this.focus) this.focus.focused = false;
+      this.focus = c;
+      if (c) c.focused = true;
+    },
+    requestRender() {},
+  };
+  let mounted: any;
+  const notes: string[] = [];
+  const ctx: any = {
+    hasUI: true,
+    sessionManager: { getSessionId: () => "box-session" },
+    ui: {
+      notify: (m: string) => notes.push(m),
+      setWidget(_k: string, factory: any) {
+        mounted?.dispose?.();
+        mounted = factory?.(tui);
+      },
+    },
+  };
+  return { ctx, tui, editor, typed, notes, widget: () => mounted };
+}
+
+describe("SubagentWidget", () => {
+  function setup(list = ["a", "b", "c"]) {
+    const ui = fakeUi();
+    const names = [...list];
+    const opened: string[] = [];
+    let selected: number | null = null;
+    const box = new SubagentWidget(ui.tui, {
+      names: () => names,
+      render: (_w, s) => { selected = s; return []; },
+      onOpen: (n) => opened.push(n),
+    });
+    const sel = () => { box.render(80); return selected; };
+    const mouse = (type: string, y: number, extra = {}) => {
+      const r = box.handleMouse({ type, button: "left", x: 5, y, width: 80, height: names.length + 2, ...extra } as any);
+      if (r?.focus) ui.tui.setFocus(box);
+      return r;
+    };
+    return { ...ui, names, opened, box, sel, mouse };
+  }
+
+  it("shows no selection until focused, wraps, and leaves on Escape", () => {
+    const t = setup();
+    assert.equal(t.sel(), null);
+    t.box.focus();
+    assert.equal(t.sel(), 0);
+    t.box.handleInput("\x1b[A");
+    assert.equal(t.sel(), 2);
+    t.box.handleInput(DOWN);
+    assert.equal(t.sel(), 0);
+    t.box.handleInput("\x1b");
+    assert.equal(t.tui.focus, t.editor);
+    assert.deepEqual([t.opened, t.typed], [[], []]);
+  });
+
+  it("sends other keys to the editor instead of swallowing them", () => {
+    const t = setup();
+    t.box.focus();
+    t.box.handleInput("h");
+    assert.equal(t.tui.focus, t.editor);
+    assert.deepEqual(t.typed, ["h"]);
+  });
+
+  it("keeps the same subagent selected when another one finishes", () => {
+    const t = setup();
+    t.box.focus();
+    t.box.handleInput(DOWN);
+    t.names.shift();
+    assert.equal(t.sel(), 0);
+    t.box.handleInput("\r");
+    assert.deepEqual(t.opened, ["b"]);
+  });
+
+  it("clicking a row opens it; clicking the border only focuses", () => {
+    const t = setup();
+    t.mouse("press", 0);
+    t.mouse("click", 0);
+    assert.equal(t.tui.focus, t.box);
+    assert.deepEqual(t.opened, []);
+    t.mouse("move", 3, { button: "none" });
+    assert.equal(t.sel(), 2);
+    t.mouse("wheel", 1, { button: "none", wheelDelta: -3 });
+    assert.equal(t.sel(), 1);
+    t.mouse("press", 3);
+    t.mouse("release", 3);
+    t.mouse("click", 3);
+    assert.deepEqual(t.opened, ["c"]);
+    assert.equal(t.tui.focus, t.editor);
+    assert.equal(t.mouse("wheel", 1, { wheelDelta: 1 }), undefined, "unfocused: the transcript scrolls");
+  });
+});
 
 const spec = (label: string) => ({ label, command: ["/bin/bash", "/tmp/x.sh"] });
 
@@ -250,43 +356,54 @@ describe("rex.ts spawning (FakeRex)", () => {
     assert.equal(fake.floatingLayers()[0].state, null, "a later spawn does not hide a restored layer");
   });
 
-  it("the picker focuses the chosen subagent; cancel does nothing", async () => {
+  it("the box opens the selected subagent's pane from the keyboard", async () => {
     const saved = { b: process.env.REX_BLOCK, s: process.env.REX_SESSION, d: process.env.PI_REX_SUBAGENTS_STATE_DIR };
     process.env.REX_BLOCK = "block:main";
     process.env.REX_SESSION ??= "session:test";
     process.env.PI_REX_SUBAGENTS_STATE_DIR = stateDir;
     testApi.resetGroupContext();
+    const ui = fakeUi();
     try {
-      const a = await spawnSubagentBlock(makeCtx(stateDir, { startMinimized: true }), spec("a"), { name: "a" });
-      testApi.runningSubagents.set("a", { id: "a", name: "a", agent: "scout", blockId: a.blockId });
+      const group = makeCtx(stateDir, { startMinimized: true });
+      for (const n of ["a", "b"]) {
+        const { blockId } = await spawnSubagentBlock(group, spec(n), { name: n });
+        testApi.runningSubagents.set(n, {
+          id: n, name: n, agent: "scout", blockId, startTime: Date.now(),
+          statusState: createStatusState({ source: "pi", startTimeMs: Date.now() }),
+        });
+      }
+      const target = testApi.runningSubagents.get("b").blockId;
       const shortcuts = new Map<string, any>();
-      const commands = new Map<string, any>();
       (subagentsModule as any).default({
-        on() {}, registerTool() {}, registerMessageRenderer() {}, getAllTools() { return []; },
+        on() {}, registerTool() {}, registerMessageRenderer() {}, registerCommand() {}, getAllTools() { return []; },
         registerShortcut(k: string, o: any) { shortcuts.set(k, o); },
-        registerCommand(k: string, o: any) { commands.set(k, o); },
       });
-      let answer: string | undefined;
-      let offered: string[] = [];
-      const notes: string[] = [];
-      const ctx = {
-        hasUI: true,
-        sessionManager: { getSessionId: () => "picker-session" },
-        ui: {
-          select: async (_t: string, o: string[]) => { offered = o; return answer; },
-          notify: (m: string) => notes.push(m),
-        },
-      };
-      await shortcuts.get("ctrl+alt+s").handler(ctx);
-      assert.deepEqual(offered, ["a (scout) · running"]);
-      assert.equal(fake.focused, "block:main");
-      answer = offered[0];
-      await commands.get("subagent-focus").handler("", ctx);
-      assert.deepEqual(notes, []);
-      assert.equal(fake.focused, a.blockId);
+      testApi.setLatestCtx(ui.ctx);
+      shortcuts.get("ctrl+alt+s").handler(ui.ctx);
+      const box = ui.widget();
+      assert.equal(ui.tui.focus, box);
+      testApi.updateWidget();
+      assert.equal(ui.widget(), box, "a refresh keeps the focused component");
+      assert.ok(box.render(80).every((l: string) => visibleWidth(l) === 80));
+      assert.match(box.render(80)[1], /\x1b\[7m→/);
+      box.handleInput(DOWN);
+      assert.match(box.render(80)[2], /\x1b\[7m→/);
+      box.handleInput("\r");
+      assert.equal(ui.tui.focus, ui.editor, "the editor has focus again");
+      for (let i = 0; i < 50 && fake.focused !== target; i++) await new Promise((r) => setTimeout(r, 10));
+      assert.equal(fake.focused, target);
       assert.equal(fake.floatingLayers()[0].state, null);
+      assert.deepEqual(ui.notes, []);
+      // All done while focused: the box goes away and focus is not lost.
+      box.focus();
+      testApi.runningSubagents.clear();
+      testApi.updateWidget();
+      assert.equal(ui.widget(), undefined);
+      assert.equal(ui.tui.focus, ui.editor);
     } finally {
-      testApi.runningSubagents.delete("a");
+      testApi.runningSubagents.clear();
+      testApi.updateWidget();
+      testApi.setLatestCtx(null);
       testApi.resetGroupContext();
       for (const [k, v] of [["REX_BLOCK", saved.b], ["REX_SESSION", saved.s], ["PI_REX_SUBAGENTS_STATE_DIR", saved.d]] as const) {
         if (v === undefined) delete process.env[k];

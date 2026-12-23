@@ -32,8 +32,21 @@ This is a Rex-only port of [pi-interactive-subagents](https://github.com/amosblo
 | `/subagents-view dock` | Move all sub-agents into the tiled layout beside the main pane (stacked). Spawns while docked join the docked group |
 | `/subagents-view float` | Put them all back into one floating layer |
 | `/subagent-focus <name>` | Restore the layer if it is minimized, then focus that sub-agent (autocompletes running names) |
-| `/subagent-focus` or `Ctrl+Alt+S` | Open a picker of running and failed sub-agents. ↑/↓ to move, Enter to go to that pane, Esc to cancel |
+| `/subagent-focus` or `Ctrl+Alt+S` | Move into the Subagents box (see below) |
 | `/subagents-clear` | Close the panes of failed sub-agents |
+
+### Selecting in the Subagents box
+
+| Input | What it does |
+| --- | --- |
+| `Ctrl+Alt+S` | Move keyboard focus into the box, and back out |
+| ↑/↓ | Move the selection |
+| Enter | Go to the selected sub-agent's pane (restores the layer if it is minimized) |
+| Esc | Back to the editor. Any other key also goes back and is typed there |
+| Click a row | Go to that sub-agent's pane |
+| Click the border | Focus the box; then hover or scroll to move the selection |
+
+The mouse works in pi's fullscreen mode. In regular mode the terminal keeps mouse input, so use the keyboard.
 
 ## Tools
 
@@ -168,7 +181,7 @@ Copy `config.json.example` to `config.json` in the package root (it is gitignore
 | `layout.direction` | `columns` (default) or `rows` inside the floating layer |
 | `layout.bounds` | Default position and size of the floating layer, `[x, y, w, h]` as fractions of the window |
 | `layout.enlargedBounds` | Rect used by `/subagents-view enlarge` |
-| `layout.startMinimized` | Open each new floating layer minimized (default `false`). The widget still shows progress; pick a sub-agent with `Ctrl+Alt+S` or run `/subagents-view restore` to see the panes |
+| `layout.startMinimized` | Open each new floating layer minimized (default `false`). The widget still shows progress; select a sub-agent in it (`Ctrl+Alt+S` or a click) or run `/subagents-view restore` to see the panes |
 | `launch.interactiveShell` | Run the launch script through your shell's interactive config (`~/.zshrc`), like a command you type. The script also carries pi's `PATH` |
 | `childExtensions` | Extra extensions (paths or `npm:` sources) loaded into every restricted child, for example a provider-login extension your models depend on. Children start with `--no-extensions`, so without this they can't log in |
 | `toolExtensions` | Map extra tool names to the extension that provides them |
